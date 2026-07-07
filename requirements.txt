@@ -1,0 +1,16 @@
+# Exact versions used to produce the results in the paper.
+# Install with:  pip install -r requirements.txt
+#
+# Note: torch should ideally be installed first with the wheel that matches
+# your CUDA version (see https://pytorch.org/get-started/locally/). The pin
+# below is a CPU/CUDA-agnostic minimum; on a GPU box prefer the official index.
+torch==2.3.1
+transformers==4.42.4
+accelerate==0.32.1
+huggingface-hub==0.24.0
+pyyaml==6.0.1
+tqdm==4.66.4
+pandas==2.2.2
+
+# Development / testing
+pytest==8.2.2

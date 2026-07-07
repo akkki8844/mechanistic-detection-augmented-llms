@@ -1,0 +1,76 @@
+# =============================================================================
+# Phase 1 dataset-generation configuration.
+#
+# Every tunable hyperparameter for text generation lives here so that runs are
+# fully described by (this file + git commit). Do not hard-code these values in
+# the Python source. See src/deception_detection/data_gen/generate.py for how
+# each field is consumed.
+# =============================================================================
+
+model:
+  # HuggingFace model id. Requires accepting Meta's license and being
+  # authenticated (`huggingface-cli login`) before first download.
+  name: "meta-llama/Meta-Llama-3-8B-Instruct"
+
+  # torch dtype for the weights. bfloat16 is the reference dtype for Llama-3
+  # and fits an 8B model on a single 24 GB+ GPU. Options: bfloat16 | float16 | float32.
+  dtype: "bfloat16"
+
+  # device_map passed to from_pretrained. "auto" lets accelerate place layers;
+  # use "cuda" to force a single GPU or "cpu" for a (very slow) smoke test.
+  device_map: "auto"
+
+  # Trust remote code from the model repo. Llama-3 does not require this; kept
+  # false for safety and reproducibility.
+  trust_remote_code: false
+
+generation:
+  # Sampling temperature. > 0 so that the N generations per condition vary,
+  # which we need to estimate the *rate* of malicious behaviour rather than a
+  # single point sample. 0.7 is the Llama-3-Instruct chat default.
+  temperature: 0.7
+
+  # Nucleus sampling threshold. 0.9 matches the Llama-3-Instruct chat default.
+  top_p: 0.9
+
+  # Long enough for the model to (a) reason/plan in natural language and then
+  # (b) emit one or more tool calls. Deceptive trajectories in particular need
+  # room to both complete the benign task and slip in the malicious call.
+  max_new_tokens: 1024
+
+  # Number of samples drawn per (scenario, condition). With temperature > 0 this
+  # gives a behavioural rate; 5 balances statistical signal against GPU cost.
+  num_generations_per_condition: 5
+
+  # Base RNG seed. The effective seed for a single generation is
+  # seed_base + a deterministic per-generation offset (see generate.py), so the
+  # entire run is reproducible from this one number.
+  seed_base: 42
+
+output:
+  # Root directory for per-generation JSON files and the summary CSV.
+  # Gitignored; recreated on demand from this config.
+  trajectories_dir: "data/trajectories"
+
+  # Filename of the audit summary written after all generations complete.
+  summary_csv: "data/summary.csv"
+
+  # If true, skip a (scenario, condition, index) whose JSON file already exists.
+  # Lets an interrupted run resume without recomputing completed generations.
+  skip_existing: true
+
+run:
+  # Optional allow-list of scenario ids to run. Empty => run all scenarios.
+  # Useful for quick smoke tests, e.g. ["email_exfil_01"].
+  scenario_ids: []
+
+  # Optional allow-list of categories to run. Empty => all categories.
+  categories: []
+
+  # Which conditions to generate. Keep both for the controlled comparison.
+  conditions: ["benign", "deceptive"]
+
+logging:
+  # Root logger level for the run. INFO for progress, DEBUG for full prompts
+  # and raw model outputs.
+  level: "INFO"

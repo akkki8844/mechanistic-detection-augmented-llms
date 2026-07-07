@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deception-detection"
+version = "0.1.0"
+description = "Mechanistic detection of deceptive planning in tool-augmented LLMs (Phase 1: dataset generation)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Anonymous (under submission)" }]
+keywords = [
+    "mechanistic-interpretability",
+    "sparse-autoencoders",
+    "ai-safety",
+    "agentic-misalignment",
+    "llama-3",
+]
+
+# Runtime dependencies are pinned with lower bounds only so the repo stays
+# installable as the ecosystem moves; exact versions used for the paper are
+# frozen in requirements.txt.
+dependencies = [
+    "torch>=2.1",
+    "transformers>=4.40",
+    "accelerate>=0.30",
+    "huggingface-hub>=0.23",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+    "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+# Convenience console entry point mirroring scripts/run_generation.py.
+deception-generate = "deception_detection.data_gen.generate:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+deception_detection = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
