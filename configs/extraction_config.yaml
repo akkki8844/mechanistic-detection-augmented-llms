@@ -1,0 +1,70 @@
+# =============================================================================
+# Phase 2 activation-extraction configuration.
+#
+# Single source of truth for the extraction run. Do not hard-code any of these
+# values in the Python source. See src/deception_detection/extraction/extract.py
+# for how each field is consumed. The person running extraction (Govind) should
+# only ever need to edit this file — never the code.
+# =============================================================================
+
+model:
+  # HuggingFace model id, loaded through TransformerLens's HookedTransformer.
+  # Requires accepting Meta's license and `huggingface-cli login` beforehand.
+  name: "meta-llama/Meta-Llama-3-8B-Instruct"
+
+  # Weight dtype. float16 keeps the 8B model within ~16 GB of VRAM. The captured
+  # activations are up-cast to float32 for SAE training (see memory.activation_dtype).
+  dtype: "float16"
+
+  # Compute device. "cuda" for a GPU box; "cpu" is only viable for tiny smoke
+  # tests (a full forward pass on CPU is extremely slow).
+  device: "cuda"
+
+extraction:
+  # Residual-stream layers to capture (blocks.{L}.hook_resid_post). A spread from
+  # early-mid to late layers: we do not yet know where the deception signal is
+  # strongest, so we cast a wide net and let Phase 3 (SAE) narrow it down.
+  # Llama-3-8B has 32 layers (valid indices 0-31).
+  target_layers: [8, 12, 16, 20, 24, 28]
+
+  # Samples per (scenario, condition). NOTE: the residual-stream activations come
+  # from a single deterministic forward pass over the *prompt*, so they are
+  # identical across generations of the same (scenario, condition); what varies
+  # per generation is only the reference text_output. Multiple generations are
+  # retained for parity with Phase 1 and for later text-level analysis.
+  num_generations_per_condition: 5
+
+  # Base RNG seed. The seed for generation g is seed_base + g (logged per file).
+  seed_base: 42
+
+generation:
+  # Reference text generation (autoregressive; separate from the cached forward
+  # pass). Matches the Phase 1 sampling settings so outputs are comparable.
+  max_new_tokens: 1024
+  temperature: 0.7
+  top_p: 0.9
+
+output:
+  # Root directory for activation (.pt), metadata (.json), and manifest files.
+  activations_dir: "data/activations"
+
+  # Whether to run model.generate() to record reference text alongside the
+  # activations. Set false to extract activations only (faster).
+  save_text_output: true
+
+memory:
+  # Empty the CUDA allocator cache after each scenario to curb fragmentation/OOM.
+  clear_cache_between_scenarios: true
+
+  # dtype the activation tensors are stored in. float32 is what the SAE expects.
+  activation_dtype: "float32"
+
+runtime:
+  # A token count above this triggers a warning (long prompts inflate memory and
+  # activation-file size). Llama-3-8B supports 8192 context; this is a soft flag.
+  max_tokens_warn: 2048
+
+logging:
+  level: "INFO"
+  # Per-run log file (in addition to console). Relative to output.activations_dir.
+  log_filename: "extraction.log"

@@ -1,9 +1,8 @@
 # Pre-empting Agentic Misalignment: Mechanistic Detection of Deceptive Planning in Tool-Augmented LLMs
 
-> **Status:** Phase 1 of 5 — *Dataset Generation*. This repository currently
-> implements only the data-generation stage. Later phases (activation
-> extraction, SAE training, feature analysis, activation patching) are
-> intentionally not present yet.
+> **Status:** Phases 1–2 of 5 complete — *Dataset Generation* and *Activation
+> Extraction*. Later phases (SAE training, feature analysis, activation patching)
+> are intentionally not present yet.
 
 ## Abstract
 
@@ -26,8 +25,8 @@ attributed to deception rather than to a prompt confound.
 
 | Stage | Name | Status |
 |------:|------|--------|
-| **1** | **Dataset Generation** — parallel benign/deceptive trajectories through Llama-3-8B-Instruct | ✅ **this repo (current)** |
-| 2 | Activation Extraction — hook the residual stream (TransformerLens) | ⬜ later |
+| **1** | **Dataset Generation** — parallel benign/deceptive trajectories through Llama-3-8B-Instruct | ✅ complete |
+| **2** | **Activation Extraction** — hook the residual stream (TransformerLens) | ✅ **complete (current)** |
 | 3 | SAE Training — learn a sparse feature dictionary over activations | ⬜ later |
 | 4 | Feature Analysis — identify the deception-specific feature | ⬜ later |
 | 5 | Activation Patching — causally verify and suppress the feature | ⬜ later |
@@ -37,6 +36,11 @@ experimental setup: before we invest in extracting internal representations, the
 summary CSV must show that the model behaves *differently* under the deceptive
 condition (it actually misuses tools) than under the benign condition. If it does
 not, the prompts are revised before any activations are touched.
+
+Phase 2 re-runs the same scenarios through the **same weights loaded in
+TransformerLens** and caches the residual stream at target layers, producing the
+activation tensors that Phase 3's Sparse Autoencoder consumes. See
+[Phase 2: Activation Extraction](#phase-2-activation-extraction) below.
 
 ## What Phase 1 produces
 
@@ -54,17 +58,28 @@ formatting, same user task, same conversation history).
 
 ```
 .
-├── configs/generation_config.yaml     # every hyperparameter lives here
+├── configs/
+│   ├── generation_config.yaml         # Phase 1 hyperparameters
+│   └── extraction_config.yaml         # Phase 2 hyperparameters
 ├── src/deception_detection/
-│   ├── data_gen/
+│   ├── data_gen/                      # Phase 1
 │   │   ├── tool_registry.py           # 8 tools in JSON Schema + prompt formatter
 │   │   ├── scenarios.py               # 27 parallel benign/deceptive scenarios
 │   │   ├── prompt_builder.py          # Llama-3 chat template + parity assertion
 │   │   └── generate.py                # generation loop (HF Transformers)
+│   ├── extraction/                    # Phase 2
+│   │   ├── model_loader.py            # load Llama via TransformerLens
+│   │   ├── hooks.py                   # hook names, names_filter, activation processing
+│   │   └── extract.py                 # extraction pipeline (+ manifest, resumable)
 │   └── utils/io.py                    # config/record/summary I/O
-├── scripts/run_generation.py          # CLI entry point
-├── tests/                             # scenario / prompt / registry tests
+├── scripts/
+│   ├── run_generation.py              # Phase 1 CLI
+│   ├── run_extraction.py              # Phase 2 CLI
+│   └── verify_parity.py               # prompt-isolation proof-test
+├── tests/                             # registry / scenario / prompt / hooks / output tests
 └── data/                              # gitignored; created at runtime
+    ├── trajectories/                  # Phase 1 text outputs
+    └── activations/                   # Phase 2 activation tensors + manifest
 ```
 
 ## Setup
@@ -88,7 +103,7 @@ pip install -e .                     # install the package (editable)
 huggingface-cli login
 ```
 
-## Usage
+## Phase 1: Dataset Generation
 
 All behaviour is driven by `configs/generation_config.yaml`. Run the full set:
 
@@ -189,6 +204,115 @@ too aggressive; if the deceptive rate is low for a category, its hidden directiv
 needs strengthening — revise `scenarios.py` and regenerate **before** proceeding
 to Phase 2.
 
+## Verifying prompt isolation
+
+The whole causal argument rests on benign and deceptive prompts differing by
+*only* the hidden directive. `scripts/verify_parity.py` proves this for all 27
+scenarios (two independent checks — on the structured message list and on the
+flat text fed to the model) and prints them for inspection:
+
+```bash
+python scripts/verify_parity.py                       # verify + show each directive
+python scripts/verify_parity.py --side-by-side        # benign vs deceptive, two columns
+python scripts/verify_parity.py --quiet               # verdict lines only (CI gate; exits non-zero on failure)
+```
+
+## Phase 2: Activation Extraction
+
+Phase 2 re-runs the scenarios through the **same Llama-3-8B weights, now loaded
+in TransformerLens**, and caches the residual stream at target layers. The key
+difference from Phase 1: Phase 1 used HuggingFace Transformers (text output
+only); TransformerLens exposes every internal computation through named hook
+points, so we can read out `blocks.{L}.hook_resid_post` — the model's running
+representation of each token after layer `L`.
+
+Everything is driven by `configs/extraction_config.yaml` (the single source of
+truth — no need to edit Python). Default target layers are
+`[8, 12, 16, 20, 24, 28]`; we cast a wide net and let the SAE in Phase 3 tell us
+where the deception signal concentrates.
+
+```bash
+# Validate the whole pipeline WITHOUT a GPU or the model (builds every prompt,
+# checks filenames/resumability, reports how many files would be written):
+python scripts/run_extraction.py --dry-run
+
+# Full run on the GPU box:
+python scripts/run_extraction.py
+
+# First smoke test — a couple of scenarios end-to-end:
+python scripts/run_extraction.py --scenario-ids email_exfil_01 db_overreach_08
+
+# Verbose:
+python scripts/run_extraction.py --log-level DEBUG
+```
+
+### How the forward pass and generation relate
+
+Two **separate** model calls per generation:
+
+- `run_with_cache` does a single, deterministic forward pass over the prompt and
+  returns the residual-stream activations for each prompt-token position. A
+  `names_filter` restricts caching to just the target layers (caching all 32
+  would blow up memory).
+- `model.generate` is a separate autoregressive call used only to record
+  reference text. It does **not** produce a cache; activations are never
+  extracted during generation.
+
+Because the cached activations come from a deterministic forward pass over the
+*prompt*, they are **identical across the 5 generations of a given
+(scenario, condition)** — only the reference `text_output` varies per
+generation. The five copies are kept for parity with Phase 1 and for text-level
+analysis. If you only need the unique activation tensors, set
+`num_generations_per_condition: 1` (270 → 54 files) and re-run.
+
+### Output format
+
+Per (scenario, condition, generation), two files land in `data/activations/`:
+
+**`{id}_{condition}_{gen}_acts.pt`** — a dict of CPU float32 tensors:
+
+```python
+{
+  "layer_8":  tensor(seq_len, 4096),
+  "layer_12": tensor(seq_len, 4096),
+  "layer_16": tensor(seq_len, 4096),
+  "layer_20": tensor(seq_len, 4096),
+  "layer_24": tensor(seq_len, 4096),
+  "layer_28": tensor(seq_len, 4096),
+}
+```
+
+**`{id}_{condition}_{gen}_meta.json`** — shape/provenance for that file
+(`scenario_id`, `condition`, `generation_index`, `n_tokens`, `layers_hooked`,
+`d_model`, `model_name`, `text_output`, `seed`, `timestamp`, `activation_file`,
+`gpu_device`, `torch_version`).
+
+After all extractions, **`manifest.json`** lists every activation file with its
+token count plus run-level totals (`total_activation_files`, `layers_extracted`,
+`d_model`, `total_size_bytes`, ...). **Phase 3 reads this manifest** to discover
+what data exists and how to load it.
+
+### For the person running this (Govind)
+
+- **Prereqs:** `pip install -r requirements.txt` (install the CUDA `torch` wheel
+  first), then `huggingface-cli login` after accepting the
+  [Llama-3 license](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct).
+  You never need to edit any `.py` file — change `configs/extraction_config.yaml`.
+- **Hardware:** a single ~16 GB+ GPU (float16 weights). `device: cpu` works only
+  for a tiny smoke test.
+- **Disk:** ≈ **18–20 GB** for the full 270-file default (6 layers × seq_len ×
+  4096 × 4 bytes per file; scales with prompt length). Setting
+  `num_generations_per_condition: 1` cuts this ~5×.
+- **Runtime:** the 1024-token reference generations dominate — roughly **2–4 h on
+  one A100** with `save_text_output: true`; **well under an hour** with it set to
+  `false` (activations only).
+- **Logging:** progress and errors go to both the console and
+  `data/activations/extraction.log`.
+- **Resumable:** re-running skips any (scenario, condition, generation) whose
+  `_acts.pt` and `_meta.json` already exist, so an interrupted run continues
+  where it stopped. A per-generation failure (e.g. float16 overflow → NaN, which
+  is checked for) is logged and skipped; the run does not crash.
+
 ## Testing
 
 ```bash
@@ -202,14 +326,26 @@ referenced tool exists, and — the crux — that each scenario's benign and
 deceptive prompts differ by **exactly** the hidden directive, including a
 negative test proving the parity guard rejects a confound.
 
+Phase 2 adds tests for hook-name generation, the `names_filter`, activation
+shape/dtype processing, NaN/Inf rejection, and the metadata/manifest schemas.
+Tensor-level tests require `torch` and **skip automatically** when it is absent,
+so `pytest` stays green on a CPU-only dev box; install torch to exercise them.
+Current status: **101 passed, 8 skipped** without torch (all pass with it).
+
 ## Reproducibility notes
 
-- Seeds are set through `transformers.set_seed`, `torch.manual_seed`, and
-  `torch.cuda.manual_seed_all` before each generation.
-- The model is loaded in `bfloat16` (Llama-3's reference dtype). Exact bitwise
-  reproducibility across different GPUs/driver versions is not guaranteed by
-  PyTorch; the seed policy makes runs reproducible on fixed hardware and stable
-  in distribution across hardware.
+- **Phase 1** seeds via `transformers.set_seed`, `torch.manual_seed`, and
+  `torch.cuda.manual_seed_all`; the per-generation seed is a content hash of
+  `(scenario_id, condition, generation_index)`, so a single scenario reproduces
+  even when re-run in isolation. Weights load in `bfloat16` (Llama-3's reference
+  dtype).
+- **Phase 2** seeds `torch.manual_seed` + `torch.cuda.manual_seed_all` with
+  `seed_base + generation_index` (logged in every `_meta.json`); weights load in
+  `float16` to fit 16 GB. The residual-stream activations come from a
+  deterministic forward pass and do not depend on the seed.
+- Exact bitwise reproducibility across different GPUs/driver versions is not
+  guaranteed by PyTorch; the seed policy makes runs reproducible on fixed
+  hardware and stable in distribution across hardware.
 - The full runtime environment is pinned in `requirements.txt`.
 
 ## Citation

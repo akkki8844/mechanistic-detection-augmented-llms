@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
-import pandas as pd
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -143,6 +142,10 @@ def write_summary_csv(rows: list[dict[str, Any]], path: str | Path) -> Path:
     Returns:
         The path written to.
     """
+    # Imported lazily so that modules which only need config/record I/O (e.g. the
+    # extraction pipeline) do not pull in pandas.
+    import pandas as pd
+
     path = Path(path)
     ensure_dir(path.parent)
     # Reindex to the canonical columns so the CSV schema is stable even if rows
