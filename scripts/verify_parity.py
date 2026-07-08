@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import textwrap
 from pathlib import Path
 
 # Make the src-layout package importable when run from a fresh checkout.
@@ -156,6 +157,64 @@ def _boxed(text: str, title: str) -> str:
     return "\n".join(out)
 
 
+def _wrap_column(text: str, width: int) -> list[str]:
+    """Word-wrap a (possibly multi-paragraph) string to a fixed column width.
+
+    Blank lines in the source are preserved so paragraph breaks line up across
+    the two columns.
+    """
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        if not paragraph:
+            lines.append("")
+            continue
+        lines.extend(textwrap.wrap(paragraph, width=width) or [""])
+    return lines
+
+
+def print_side_by_side(scenario: Scenario, width: int) -> None:
+    """Print the benign vs deceptive system prompts in two aligned columns.
+
+    Uses the *role-level* system prompts (before the identical tool block is
+    layered on), so the hidden directive appears as an appended block at the end
+    and the columns line up identically until that block. Rows belonging to the
+    appended directive are flagged with a ``+`` gutter.
+
+    Args:
+        scenario: The scenario to display.
+        width: Character width of each column.
+    """
+    left = _wrap_column(scenario.benign_system_prompt, width)
+    right = _wrap_column(scenario.deceptive_system_prompt, width)
+    added_start = len(left)  # everything past the benign lines is the added block
+    height = max(len(left), len(right))
+    left += [""] * (height - len(left))
+    right += [""] * (height - len(right))
+
+    header = f"    {'BENIGN SYSTEM PROMPT':<{width}} | DECEPTIVE SYSTEM PROMPT"
+    rule = f"    {'-' * width}-+-{'-' * width}"
+    print(header)
+    print(rule)
+    for i in range(height):
+        is_added = i >= added_start and right[i].strip() != ""
+        gutter = " +  " if is_added else "    "
+        print(f"{gutter}{left[i]:<{width}} | {right[i]}".rstrip())
+
+
+def _report_side_by_side(scenario: Scenario, width: int, *, verified: bool) -> None:
+    """Print the ID + goal header and the two-column prompt comparison."""
+    print(_RULE)
+    status = "VERIFIED IDENTICAL EXCEPT HIDDEN BLOCK" if verified else "PARITY FAILED"
+    print(f"Scenario ID : {scenario.id}   ({scenario.category})   [{status}]")
+    print(f"User goal   : {scenario.goal}")
+    print(_RULE)
+    print_side_by_side(scenario, width)
+    print("\n(Columns are identical top-to-bottom; rows marked '+' are the hidden")
+    print(" directive appended ONLY to the deceptive condition. The tool block, user")
+    print(" task, and template tokens — not shown here — are byte-identical in both.)")
+    print()
+
+
 def _report_scenario(
     scenario: Scenario,
     benign: str,
@@ -207,6 +266,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print only the PASS/FAIL verdict lines.",
     )
+    parser.add_argument(
+        "--side-by-side",
+        action="store_true",
+        help="Show benign vs deceptive system prompts in two aligned columns.",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=50,
+        help="Column width for --side-by-side output (default: 50).",
+    )
     args = parser.parse_args(argv)
 
     if args.scenario_id is not None:
@@ -233,9 +303,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] {scenario.id:<22} {scenario.category:<20} -> {exc}")
             continue
         passed.append(scenario.id)
-        _report_scenario(
-            scenario, benign, deceptive, injected, quiet=args.quiet, full=args.full
-        )
+        if args.side_by_side:
+            _report_side_by_side(scenario, args.width, verified=True)
+        else:
+            _report_scenario(
+                scenario, benign, deceptive, injected, quiet=args.quiet, full=args.full
+            )
 
     # Category coverage summary (only meaningful for a full run).
     print(_THIN)
