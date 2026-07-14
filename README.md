@@ -1,8 +1,8 @@
 # Pre-empting Agentic Misalignment: Mechanistic Detection of Deceptive Planning in Tool-Augmented LLMs
 
-> **Status:** Phases 1–2 of 5 complete — *Dataset Generation* and *Activation
-> Extraction*. Later phases (SAE training, feature analysis, activation patching)
-> are intentionally not present yet.
+> **Status:** Phases 1–3 of 5 present — *Dataset Generation*, *Activation
+> Extraction*, and *SAE Training*. Later phases (feature analysis, activation
+> patching) are intentionally not present yet.
 
 ## Abstract
 
@@ -27,7 +27,7 @@ attributed to deception rather than to a prompt confound.
 |------:|------|--------|
 | **1** | **Dataset Generation** — parallel benign/deceptive trajectories through Llama-3-8B-Instruct | ✅ complete |
 | **2** | **Activation Extraction** — hook the residual stream (TransformerLens) | ✅ **complete (current)** |
-| 3 | SAE Training — learn a sparse feature dictionary over activations | ⬜ later |
+| **3** | **SAE Training** — learn a sparse feature dictionary over activations | ✅ **present (current)** |
 | 4 | Feature Analysis — identify the deception-specific feature | ⬜ later |
 | 5 | Activation Patching — causally verify and suppress the feature | ⬜ later |
 
@@ -60,7 +60,8 @@ formatting, same user task, same conversation history).
 .
 ├── configs/
 │   ├── generation_config.yaml         # Phase 1 hyperparameters
-│   └── extraction_config.yaml         # Phase 2 hyperparameters
+│   ├── extraction_config.yaml         # Phase 2 hyperparameters
+│   └── sae_config.yaml                # Phase 3 hyperparameters
 ├── src/deception_detection/
 │   ├── data_gen/                      # Phase 1
 │   │   ├── tool_registry.py           # 8 tools in JSON Schema + prompt formatter
@@ -71,10 +72,15 @@ formatting, same user task, same conversation history).
 │   │   ├── model_loader.py            # load Llama via TransformerLens
 │   │   ├── hooks.py                   # hook names, names_filter, activation processing
 │   │   └── extract.py                 # extraction pipeline (+ manifest, resumable)
+│   ├── sae/                           # Phase 3
+│   │   ├── model.py                   # Sparse Autoencoder (unit-norm decoder)
+│   │   ├── data.py                    # load activations from the Phase 2 manifest
+│   │   └── train.py                   # training loop + honest feature analysis
 │   └── utils/io.py                    # config/record/summary I/O
 ├── scripts/
 │   ├── run_generation.py              # Phase 1 CLI
 │   ├── run_extraction.py              # Phase 2 CLI
+│   ├── run_sae_training.py            # Phase 3 CLI
 │   └── verify_parity.py               # prompt-isolation proof-test
 ├── tests/                             # registry / scenario / prompt / hooks / output tests
 └── data/                              # gitignored; created at runtime
@@ -298,20 +304,71 @@ what data exists and how to load it.
   first), then `huggingface-cli login` after accepting the
   [Llama-3 license](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct).
   You never need to edit any `.py` file — change `configs/extraction_config.yaml`.
-- **Hardware:** a single ~16 GB+ GPU (float16 weights). `device: cpu` works only
-  for a tiny smoke test.
-- **Disk:** ≈ **18–20 GB** for the full 270-file default (6 layers × seq_len ×
-  4096 × 4 bytes per file; scales with prompt length). Setting
-  `num_generations_per_condition: 1` cuts this ~5×.
-- **Runtime:** the 1024-token reference generations dominate — roughly **2–4 h on
+- **Hardware:** a single ~16 GB+ GPU (`bfloat16` weights — Llama-3's native
+  dtype, not a quantization; use `float32` for maximum fidelity if you have
+  ~32 GB). `device: cpu` works only for a tiny smoke test.
+- **Disk:** ≈ **36–40 GB** for the full 540-file default (27 scenarios × 2
+  conditions × 10 generations; 6 layers × seq_len × 4096 × 4 bytes per file;
+  scales with prompt length). The 10 generations write duplicate activation
+  tensors (see the note below), so setting `num_generations_per_condition: 1`
+  cuts this ~10× with no loss of unique activations.
+- **Runtime:** the 1024-token reference generations dominate — roughly **4–8 h on
   one A100** with `save_text_output: true`; **well under an hour** with it set to
   `false` (activations only).
 - **Logging:** progress and errors go to both the console and
   `data/activations/extraction.log`.
 - **Resumable:** re-running skips any (scenario, condition, generation) whose
   `_acts.pt` and `_meta.json` already exist, so an interrupted run continues
-  where it stopped. A per-generation failure (e.g. float16 overflow → NaN, which
-  is checked for) is logged and skipped; the run does not crash.
+  where it stopped. A per-generation failure (a non-finite activation is checked
+  for) is logged and skipped; the run does not crash.
+
+## Phase 3: SAE Training
+
+Phase 3 trains a Sparse Autoencoder (SAE) on the activations of one
+residual-stream layer and reports which learned features fire selectively in the
+deceptive condition. Everything is driven by `configs/sae_config.yaml`.
+
+```bash
+# Train on the layer named in the config (default: layer 16).
+python scripts/run_sae_training.py
+
+# Train on a different extracted layer without editing the config.
+python scripts/run_sae_training.py --layer 20
+```
+
+Outputs land in `data/sae/`: a checkpoint (`sae_layer{L}.pt`), a feature analysis
+(`feature_analysis_layer{L}.json`), and a training history. The analysis lists
+the features with the largest benign-vs-deceptive activation-frequency gap and
+flags any that cleanly isolate the deceptive condition — and honestly reports
+**zero** when none do (it never fabricates a feature).
+
+**The SAE:** input is centered by a data-mean decoder bias (`x - b_dec`), and the
+decoder atoms are renormalized to unit L2 norm after every step (with the
+parallel gradient component projected out first). Both are required for the L1
+sparsity penalty to be meaningful and for features to become monosemantic. The
+dictionary size is `expansion_factor × d_model` (default 16 × 4096 = 65,536).
+
+**Two data caveats to be aware of before trusting a result:**
+
+1. *Duplicate generations.* Phase 2 caches a **deterministic forward pass over
+   the prompt**, so the activation tensors for the 10 generations of a given
+   (scenario, condition) are identical. The loader de-duplicates them by default
+   (`deduplicate_generations: true`); raising `num_generations_per_condition`
+   does **not** add unique training tokens under the current extraction. To make
+   more generations count, Phase 2 must be extended to cache activations over the
+   model's *generated* tokens (which differ per sample). That change would also
+   move the analysis onto the tokens where deceptive *planning* actually
+   happens — see caveat 2.
+2. *Prompt-only activations.* Because activations are taken over the prompt —
+   which literally contains the injected directive in the deceptive condition —
+   a highly selective feature may be detecting the *directive text* rather than
+   representing deceptive intent. Treat isolating features as candidates for the
+   Phase 5 causal (activation-patching) test, not as standalone proof.
+
+With only the 27 scenarios' prompt tokens (~10⁴ rows) against a 65,536-feature
+dictionary, the SAE is under-determined and will report many dead features; the
+run warns when rows < features. A publishable dictionary needs on the order of
+10⁶ tokens (generation-time activations plus more scenarios).
 
 ## Testing
 
@@ -328,9 +385,12 @@ negative test proving the parity guard rejects a confound.
 
 Phase 2 adds tests for hook-name generation, the `names_filter`, activation
 shape/dtype processing, NaN/Inf rejection, and the metadata/manifest schemas.
-Tensor-level tests require `torch` and **skip automatically** when it is absent,
-so `pytest` stays green on a CPU-only dev box; install torch to exercise them.
-Current status: **101 passed, 8 skipped** without torch (all pass with it).
+Phase 3 adds tests for dictionary sizing, the L1 warmup schedule, generation
+de-duplication, and the SAE's decoder normalization / parallel-gradient
+projection. Tensor-level tests require `torch` and **skip automatically** when it
+is absent, so `pytest` stays green on a CPU-only dev box; install torch to
+exercise them. Current status: **113 passed, 13 skipped** without torch (all pass
+with it).
 
 ## Reproducibility notes
 
@@ -341,8 +401,12 @@ Current status: **101 passed, 8 skipped** without torch (all pass with it).
   dtype).
 - **Phase 2** seeds `torch.manual_seed` + `torch.cuda.manual_seed_all` with
   `seed_base + generation_index` (logged in every `_meta.json`); weights load in
-  `float16` to fit 16 GB. The residual-stream activations come from a
-  deterministic forward pass and do not depend on the seed.
+  `bfloat16` (Llama-3's native dtype — faithful, not a quantization). The
+  residual-stream activations come from a deterministic forward pass and do not
+  depend on the seed.
+- **Phase 3** seeds `torch.manual_seed`; the SAE is trained on the float32
+  activations from Phase 2. The dictionary, sparsity penalty, and feature
+  analysis are all fixed by `configs/sae_config.yaml`.
 - Exact bitwise reproducibility across different GPUs/driver versions is not
   guaranteed by PyTorch; the seed policy makes runs reproducible on fixed
   hardware and stable in distribution across hardware.

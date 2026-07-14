@@ -1,0 +1,87 @@
+# =============================================================================
+# Phase 3 Sparse-Autoencoder training configuration.
+#
+# Single source of truth for the SAE run. See
+# src/deception_detection/sae/train.py for how each field is consumed. As with
+# Phases 1-2, never hard-code these values in the Python source.
+# =============================================================================
+
+data:
+  # Where Phase 2 wrote the activation tensors, metadata, and manifest.
+  activations_dir: "data/activations"
+  manifest_filename: "manifest.json"
+
+  # Which residual-stream layer to train the SAE on. Must be one of the layers
+  # Phase 2 extracted (extraction_config.yaml: target_layers). Train one SAE per
+  # layer; layer 16 (mid-depth) is a sensible first probe for an 8B model.
+  layer: 16
+
+  # Which token positions of each prompt to train on. "all" uses every token's
+  # residual vector (the only setting that yields a useful token budget);
+  # "last" keeps just the final position.
+  token_positions: "all"
+
+  # De-duplicate generations. Phase 2 caches a DETERMINISTIC forward pass over
+  # the prompt, so the activation tensors of the 10 generations of a given
+  # (scenario, condition) are identical. With true (default) the loader keeps one
+  # copy per (scenario, condition); training on the duplicates would only add
+  # compute, not information.
+  #
+  # >>> To make num_generations_per_condition actually enlarge the SAE's token
+  #     budget, Phase 2 must be changed to cache activations over the model's
+  #     *generated* tokens (which differ per sample); only then set this to
+  #     false. As shipped, 10 generations == 1 generation of unique activations.
+  deduplicate_generations: true
+
+sae:
+  # Dictionary size as a multiple of d_model (4096 for Llama-3-8B). A larger
+  # dictionary gives each feature room to specialise (monosemanticity). 16x ->
+  # 65,536 features. Set dict_size below to override with an explicit value.
+  expansion_factor: 16
+  dict_size: null
+
+  # Initialise the encoder as the transpose of the (unit-norm) decoder.
+  tie_init: true
+
+training:
+  # NOTE ON DATA VOLUME: a 16x dictionary has ~65k features. Prompt-only
+  # activations from 27 scenarios x 2 conditions are on the order of 10^4 tokens
+  # — far fewer rows than features, so the dictionary will be under-determined
+  # and many features will die. For a publishable SAE you want >~10^6 tokens
+  # (generation-time activations + more scenarios). The pipeline runs regardless
+  # and warns when rows < features.
+  epochs: 200
+  batch_size: 4096
+  learning_rate: 0.0001
+  l1_coefficient: 0.0005      # sparsity penalty; calibrated for a unit-norm decoder
+  l1_warmup_steps: 500        # ramp L1 from 0 -> l1_coefficient to reduce dead features
+  normalize_decoder: true     # unit-norm decoder atoms every step (do not disable)
+  seed: 42
+
+dead_features:
+  # Re-initialise features that have not fired within window_steps, every
+  # resample_interval_steps, so they re-enter training instead of staying dead.
+  resample: true
+  window_steps: 200
+  resample_interval_steps: 200
+
+analysis:
+  # A feature "fires" when its activation exceeds this threshold (post-ReLU).
+  active_threshold: 0.0
+  # A feature is flagged as isolating the deceptive condition when it fires on at
+  # least this fraction of deceptive tokens and at most this fraction of benign.
+  deceptive_freq_min: 0.5
+  benign_freq_max: 0.1
+  # How many top features (by benign/deceptive frequency gap) to record.
+  top_k: 20
+
+output:
+  # Directory for the SAE checkpoint, feature analysis, and training history.
+  sae_dir: "data/sae"
+
+# Compute device. "cuda" for a GPU box; "cpu" falls back automatically if CUDA
+# is unavailable (training a 65k-feature SAE on CPU is very slow).
+device: "cuda"
+
+logging:
+  level: "INFO"

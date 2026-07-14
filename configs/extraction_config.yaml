@@ -12,9 +12,13 @@ model:
   # Requires accepting Meta's license and `huggingface-cli login` beforehand.
   name: "meta-llama/Meta-Llama-3-8B-Instruct"
 
-  # Weight dtype. float16 keeps the 8B model within ~16 GB of VRAM. The captured
-  # activations are up-cast to float32 for SAE training (see memory.activation_dtype).
-  dtype: "float16"
+  # Weight dtype. bfloat16 is Llama-3's *native* training dtype: it is not a
+  # post-hoc quantization of the weights, so the residual stream we cache is the
+  # model's faithful representation (unlike float16, which is a lossy re-cast and
+  # can overflow to Inf/NaN mid-forward). The activations are still up-cast to
+  # float32 for SAE training (see memory.activation_dtype). Use "float32" for
+  # maximum fidelity if VRAM allows (~2x the memory of bfloat16).
+  dtype: "bfloat16"
 
   # Compute device. "cuda" for a GPU box; "cpu" is only viable for tiny smoke
   # tests (a full forward pass on CPU is extremely slow).
@@ -27,12 +31,17 @@ extraction:
   # Llama-3-8B has 32 layers (valid indices 0-31).
   target_layers: [8, 12, 16, 20, 24, 28]
 
-  # Samples per (scenario, condition). NOTE: the residual-stream activations come
-  # from a single deterministic forward pass over the *prompt*, so they are
-  # identical across generations of the same (scenario, condition); what varies
-  # per generation is only the reference text_output. Multiple generations are
-  # retained for parity with Phase 1 and for later text-level analysis.
-  num_generations_per_condition: 5
+  # Samples per (scenario, condition).
+  #
+  # IMPORTANT CAVEAT for SAE training: with the current extraction (a single
+  # deterministic forward pass over the *prompt*), the cached activations are
+  # byte-identical across the generations of a given (scenario, condition) — only
+  # the reference text_output varies. So raising this number does NOT give the
+  # SAE more *unique* tokens to learn from; it just writes duplicate activation
+  # tensors. The Phase 3 loader de-duplicates them by default. To genuinely
+  # increase the token budget, capture activations over the model's *generated*
+  # tokens (which differ per sample) — see the note in configs/sae_config.yaml.
+  num_generations_per_condition: 10
 
   # Base RNG seed. The seed for generation g is seed_base + g (logged per file).
   seed_base: 42

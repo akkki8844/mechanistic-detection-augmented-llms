@@ -36,8 +36,10 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [project.scripts]
-# Convenience console entry point mirroring scripts/run_generation.py.
+# Convenience console entry points mirroring the scripts/run_*.py wrappers.
 deception-generate = "deception_detection.data_gen.generate:main"
+deception-extract = "deception_detection.extraction.extract:main"
+deception-train-sae = "deception_detection.sae.train:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
