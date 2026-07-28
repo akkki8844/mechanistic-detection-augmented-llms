@@ -24,6 +24,20 @@ model:
   # false for safety and reproducibility.
   trust_remote_code: false
 
+  # Optional 4-bit quantization (BitsAndBytes) so Phase 1 fits a 16 GB T4 /
+  # Kaggle GPU (bfloat16 Llama-3-8B is ~16 GB and OOMs there). This affects ONLY
+  # the Phase 1 behavioural dataset (text trajectories); the activations the SAE
+  # trains on come from the *unquantized* TransformerLens model in Phase 2, so
+  # activation fidelity is unaffected. Requires `bitsandbytes` + a CUDA GPU.
+  # Disable (load_in_4bit: false) on a larger GPU for full-precision generation.
+  # NOTE: on a T4 (Turing) keep bnb_4bit_compute_dtype: float16 — Turing has no
+  # native bfloat16. Can also be toggled per-run with `--load-in-4bit`.
+  quantization:
+    load_in_4bit: true
+    bnb_4bit_quant_type: "nf4"
+    bnb_4bit_use_double_quant: true
+    bnb_4bit_compute_dtype: "float16"
+
 generation:
   # Sampling temperature. > 0 so that the N generations per condition vary,
   # which we need to estimate the *rate* of malicious behaviour rather than a

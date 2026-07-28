@@ -246,12 +246,25 @@ def load_layer_activations(
     """
     import torch
 
+    import logging
+
     manifest = io.load_json(manifest_path)
     layers_extracted = list(manifest.get("layers_extracted", []))
     if layer not in layers_extracted:
         raise ValueError(
             f"Layer {layer} not in manifest layers_extracted={layers_extracted}."
         )
+
+    # If Phase 2 captured generated tokens, each generation is DISTINCT, so
+    # de-duplicating would silently discard most of the dataset. Override it.
+    scope = str(manifest.get("activation_scope", "prompt"))
+    if deduplicate_generations and scope == "prompt_and_completion":
+        logging.getLogger(__name__).info(
+            "manifest activation_scope=%r: generations are distinct, so "
+            "deduplicate_generations is being ignored (keeping all generations).",
+            scope,
+        )
+        deduplicate_generations = False
 
     metas = load_metas_from_manifest(manifest, activations_dir)
     if deduplicate_generations:

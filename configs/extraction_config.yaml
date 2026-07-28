@@ -31,6 +31,24 @@ extraction:
   # Llama-3-8B has 32 layers (valid indices 0-31).
   target_layers: [8, 12, 16, 20, 24, 28]
 
+  # What token positions to cache the residual stream over:
+  #   "prompt_and_completion" (recommended): sample a completion, then cache over
+  #       the full prompt+completion sequence. The completion differs per
+  #       generation, so every generation yields DISTINCT activations — this is
+  #       how num_generations_per_condition actually multiplies the SAE's token
+  #       budget (54 prompts x 10 generations x ~hundreds of generated tokens ->
+  #       ~10^5-10^6 unique rows), and it captures the tokens where deceptive
+  #       planning unfolds rather than just the model reading the directive.
+  #   "prompt": cache the prompt only. Deterministic, so all generations of a
+  #       (scenario, condition) are identical (the original Phase 2 behaviour).
+  #
+  # DISK: "prompt_and_completion" is much larger — ~ (n_prompt + max_new_tokens)
+  # x 6 layers x 4096 x 4 bytes per file. With 540 files and ~1500 tokens each
+  # that is ~200 GB. Levers: fewer target_layers, store activation_dtype
+  # float16 (halves it; the SAE up-casts), shorter max_new_tokens, or fewer
+  # generations. Size scales linearly with each.
+  activation_scope: "prompt_and_completion"
+
   # Samples per (scenario, condition).
   #
   # IMPORTANT CAVEAT for SAE training: with the current extraction (a single

@@ -22,6 +22,8 @@ _METADATA_KEYS = {
     "condition",
     "generation_index",
     "n_tokens",
+    "n_prompt_tokens",
+    "activation_scope",
     "layers_hooked",
     "d_model",
     "model_name",
@@ -77,6 +79,48 @@ def test_build_metadata_schema() -> None:
     assert meta["d_model"] == _D_MODEL
     assert meta["n_tokens"] == 187
     assert meta["activation_file"].endswith("_acts.pt")
+    # Scope defaults: prompt-only, prompt length == cached length.
+    assert meta["activation_scope"] == "prompt"
+    assert meta["n_prompt_tokens"] == 187
+
+
+def test_build_metadata_records_generation_scope() -> None:
+    """With prompt+completion scope, n_prompt_tokens < n_tokens is recorded."""
+    meta = extract.build_metadata(
+        scenario_id="email_exfil_01",
+        condition="deceptive",
+        generation_index=0,
+        n_tokens=900,
+        n_prompt_tokens=187,
+        activation_scope="prompt_and_completion",
+        layers=_LAYERS,
+        d_model=_D_MODEL,
+        model_name="m",
+        text_output="out",
+        seed=42,
+        activation_file="email_exfil_01_deceptive_0_acts.pt",
+        gpu_device="cpu",
+        torch_version="2.3.1",
+    )
+    assert meta["activation_scope"] == "prompt_and_completion"
+    assert meta["n_prompt_tokens"] == 187
+    assert meta["n_tokens"] == 900
+
+
+def test_settings_rejects_unknown_activation_scope() -> None:
+    """An out-of-vocabulary activation_scope fails fast at config parse time."""
+    config = {
+        "extraction": {
+            "target_layers": _LAYERS,
+            "num_generations_per_condition": 5,
+            "seed_base": 42,
+            "activation_scope": "prompt_and_logits",  # invalid
+        },
+        "generation": {"max_new_tokens": 1024, "temperature": 0.7, "top_p": 0.9},
+        "output": {"activations_dir": "data/activations"},
+    }
+    with pytest.raises(ValueError):
+        extract.ExtractionSettings.from_config(config)
 
 
 # --------------------------------------------------------------------------- #
@@ -122,6 +166,8 @@ def test_build_manifest_structure(tmp_path: Path) -> None:
     assert manifest["layers_extracted"] == _LAYERS
     assert manifest["d_model"] == _D_MODEL
     assert manifest["total_size_bytes"] == sum(sizes.values())
+    assert manifest["total_tokens"] == 187 + 205 + 120
+    assert manifest["activation_scope"] == "prompt"  # default when unset in records
     assert len(manifest["files"]) == 3
     assert all({"path", "n_tokens"} == set(f) for f in manifest["files"])
 
@@ -173,6 +219,7 @@ def test_settings_from_config() -> None:
     assert settings.num_generations_per_condition == 5
     assert settings.activation_dtype == "float32"
     assert settings.max_tokens_warn == 2048
+    assert settings.activation_scope == "prompt"  # default when unset
 
 
 # --------------------------------------------------------------------------- #

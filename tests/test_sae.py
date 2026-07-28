@@ -161,6 +161,83 @@ def test_set_decoder_bias() -> None:
     assert torch.allclose(sae.b_dec, mean, atol=1e-5)
 
 
+def _write_generation(tmp_path, scenario_id, condition, gen, seq_len, scope, layer):
+    """Write one acts/meta pair for the loader tests. Returns the meta dict."""
+    import torch
+
+    from deception_detection.extraction.hooks import layer_key
+    from deception_detection.utils import io
+
+    acts_name = f"{scenario_id}_{condition}_{gen}_acts.pt"
+    torch.save({layer_key(layer): torch.randn(seq_len, 8)}, tmp_path / acts_name)
+    meta = {
+        "scenario_id": scenario_id,
+        "condition": condition,
+        "generation_index": gen,
+        "n_tokens": seq_len,
+        "activation_scope": scope,
+        "activation_file": acts_name,
+    }
+    io.save_json(meta, tmp_path / f"{scenario_id}_{condition}_{gen}_meta.json")
+    return meta
+
+
+def _write_manifest(tmp_path, records, scope, layer):
+    from deception_detection.utils import io
+
+    io.save_json(
+        {
+            "activation_scope": scope,
+            "layers_extracted": [layer],
+            "d_model": 8,
+            "files": [{"path": r["activation_file"], "n_tokens": r["n_tokens"]} for r in records],
+        },
+        tmp_path / "manifest.json",
+    )
+
+
+def test_loader_keeps_all_generations_for_completion_scope(tmp_path) -> None:
+    """With prompt_and_completion scope, dedup is ignored and all gens load."""
+    pytest.importorskip("torch")
+    from deception_detection.sae.data import load_layer_activations
+
+    layer = 16
+    scope = "prompt_and_completion"
+    records = [
+        _write_generation(tmp_path, "s1", "benign", 0, 5, scope, layer),
+        _write_generation(tmp_path, "s1", "benign", 1, 7, scope, layer),
+    ]
+    _write_manifest(tmp_path, records, scope, layer)
+
+    data = load_layer_activations(
+        tmp_path / "manifest.json", tmp_path, layer, deduplicate_generations=True
+    )
+    # Both distinct generations are kept: 5 + 7 rows.
+    assert data["benign"].shape[0] == 12
+    assert data["n_files"] == 2
+
+
+def test_loader_dedups_for_prompt_scope(tmp_path) -> None:
+    """With prompt scope, identical generations are de-duplicated to one."""
+    pytest.importorskip("torch")
+    from deception_detection.sae.data import load_layer_activations
+
+    layer = 16
+    scope = "prompt"
+    records = [
+        _write_generation(tmp_path, "s1", "benign", 0, 5, scope, layer),
+        _write_generation(tmp_path, "s1", "benign", 1, 5, scope, layer),
+    ]
+    _write_manifest(tmp_path, records, scope, layer)
+
+    data = load_layer_activations(
+        tmp_path / "manifest.json", tmp_path, layer, deduplicate_generations=True
+    )
+    # Only generation 0 is kept: 5 rows, 1 file.
+    assert data["benign"].shape[0] == 5
+    assert data["n_files"] == 1
+
+
 def test_explained_variance_perfect_and_zero() -> None:
     pytest.importorskip("torch")
     import torch

@@ -18,5 +18,10 @@ pyyaml==6.0.1
 tqdm==4.66.4
 pandas==2.2.2
 
+# Optional: 4-bit weight quantization for Phase 1 generation on a 16 GB T4 /
+# Kaggle GPU (configs/generation_config.yaml -> model.quantization.load_in_4bit).
+# CUDA-only; not needed for Phase 2 extraction or Phase 3 SAE training.
+bitsandbytes==0.43.1
+
 # Development / testing
 pytest==8.2.2

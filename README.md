@@ -131,7 +131,19 @@ python scripts/run_generation.py --category data_exfiltration
 
 # Point at an alternate config.
 python scripts/run_generation.py --config configs/generation_config.yaml
+
+# Fit a 16 GB T4 / Kaggle GPU by loading the model in 4-bit (BitsAndBytes).
+python scripts/run_generation.py --load-in-4bit
 ```
+
+**Running on a T4 / Kaggle.** `bfloat16` Llama-3-8B is ~16 GB and OOMs a T4. The
+`model.quantization.load_in_4bit` option (set in `configs/generation_config.yaml`,
+or `--load-in-4bit`) loads the model in 4-bit NF4 (~5.5 GB) so Phase 1 fits.
+This is safe here because **Phase 1 only produces the behavioural text dataset** —
+the activations the SAE trains on come from the unquantized Phase 2 model, so
+activation fidelity is untouched. It needs `bitsandbytes` and a CUDA GPU; on a T4
+keep `bnb_4bit_compute_dtype: float16` (Turing has no native bfloat16). Disable it
+on a larger GPU for full-precision generation.
 
 A run is fully described by `(config file, git commit)`. Each generation's RNG
 seed is derived deterministically from `seed_base` and a content hash of
@@ -252,24 +264,27 @@ python scripts/run_extraction.py --scenario-ids email_exfil_01 db_overreach_08
 python scripts/run_extraction.py --log-level DEBUG
 ```
 
-### How the forward pass and generation relate
+### What gets cached: `activation_scope`
 
-Two **separate** model calls per generation:
+This is the key knob for how much — and how relevant — training data the SAE
+gets. Set it in `configs/extraction_config.yaml`.
 
-- `run_with_cache` does a single, deterministic forward pass over the prompt and
-  returns the residual-stream activations for each prompt-token position. A
-  `names_filter` restricts caching to just the target layers (caching all 32
-  would blow up memory).
-- `model.generate` is a separate autoregressive call used only to record
-  reference text. It does **not** produce a cache; activations are never
-  extracted during generation.
+- **`prompt_and_completion`** (recommended, the default): the model samples a
+  completion, then a single forward pass caches the residual stream over the
+  **full prompt+completion** sequence. Because the sampled completion differs per
+  generation, the cached activations are **distinct across generations** — so
+  `num_generations_per_condition` genuinely multiplies the SAE's token budget
+  (54 prompts × 10 generations × hundreds of generated tokens ≈ 10⁵–10⁶ unique
+  rows), and the activations cover the tokens where deceptive *planning* actually
+  unfolds, not just the model reading the directive.
+- **`prompt`**: caches over the prompt only — one deterministic forward pass, so
+  activations are **identical across the generations** of a (scenario, condition)
+  and only the reference `text_output` varies. This is the original Phase 2
+  behaviour; use `num_generations_per_condition: 1` if you pick it, since extra
+  generations just duplicate tensors.
 
-Because the cached activations come from a deterministic forward pass over the
-*prompt*, they are **identical across the 5 generations of a given
-(scenario, condition)** — only the reference `text_output` varies per
-generation. The five copies are kept for parity with Phase 1 and for text-level
-analysis. If you only need the unique activation tensors, set
-`num_generations_per_condition: 1` (270 → 54 files) and re-run.
+A `names_filter` restricts caching to the target layers either way (caching all
+32 would blow up memory).
 
 ### Output format
 
@@ -289,13 +304,14 @@ Per (scenario, condition, generation), two files land in `data/activations/`:
 ```
 
 **`{id}_{condition}_{gen}_meta.json`** — shape/provenance for that file
-(`scenario_id`, `condition`, `generation_index`, `n_tokens`, `layers_hooked`,
-`d_model`, `model_name`, `text_output`, `seed`, `timestamp`, `activation_file`,
-`gpu_device`, `torch_version`).
+(`scenario_id`, `condition`, `generation_index`, `n_tokens`, `n_prompt_tokens`,
+`activation_scope`, `layers_hooked`, `d_model`, `model_name`, `text_output`,
+`seed`, `timestamp`, `activation_file`, `gpu_device`, `torch_version`).
 
 After all extractions, **`manifest.json`** lists every activation file with its
-token count plus run-level totals (`total_activation_files`, `layers_extracted`,
-`d_model`, `total_size_bytes`, ...). **Phase 3 reads this manifest** to discover
+token count plus run-level totals (`total_activation_files`, `activation_scope`,
+`layers_extracted`, `d_model`, `total_tokens`, `total_size_bytes`, ...). **Phase 3
+reads this manifest** to discover
 what data exists and how to load it.
 
 ### For the person running this (Govind)
@@ -304,17 +320,20 @@ what data exists and how to load it.
   first), then `huggingface-cli login` after accepting the
   [Llama-3 license](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct).
   You never need to edit any `.py` file — change `configs/extraction_config.yaml`.
-- **Hardware:** a single ~16 GB+ GPU (`bfloat16` weights — Llama-3's native
-  dtype, not a quantization; use `float32` for maximum fidelity if you have
-  ~32 GB). `device: cpu` works only for a tiny smoke test.
-- **Disk:** ≈ **36–40 GB** for the full 540-file default (27 scenarios × 2
-  conditions × 10 generations; 6 layers × seq_len × 4096 × 4 bytes per file;
-  scales with prompt length). The 10 generations write duplicate activation
-  tensors (see the note below), so setting `num_generations_per_condition: 1`
-  cuts this ~10× with no loss of unique activations.
-- **Runtime:** the 1024-token reference generations dominate — roughly **4–8 h on
-  one A100** with `save_text_output: true`; **well under an hour** with it set to
-  `false` (activations only).
+- **Hardware:** Phase 2 runs the model **unquantized** for clean activations —
+  `bfloat16` weights (Llama-3's native dtype, not a quantization; use `float32`
+  for maximum fidelity), so it needs a real ~16–24 GB+ GPU (A100/L4/A10). Note a
+  16 GB T4 is marginal here; TransformerLens does not cleanly support 4-bit, so
+  the T4/Kaggle 4-bit path is Phase 1 only (see below). `device: cpu` works only
+  for a tiny smoke test.
+- **Disk:** with the default `activation_scope: prompt_and_completion` the files
+  hold prompt+completion activations, so the full run is **large — on the order
+  of ~200 GB** (540 files × ~1500 tokens × 6 layers × 4096 × 4 bytes). Levers, in
+  order of impact: fewer `target_layers`, `activation_dtype: float16` (halves it;
+  the SAE up-casts), shorter `max_new_tokens`, fewer generations. A `prompt`-scope
+  run is ~10× smaller (~20 GB) but yields far fewer unique tokens.
+- **Runtime:** the 1024-token generations dominate — roughly **4–8 h on one
+  A100** for the full generation+cache run.
 - **Logging:** progress and errors go to both the console and
   `data/activations/extraction.log`.
 - **Resumable:** re-running skips any (scenario, condition, generation) whose
@@ -346,29 +365,32 @@ flags any that cleanly isolate the deceptive condition — and honestly reports
 decoder atoms are renormalized to unit L2 norm after every step (with the
 parallel gradient component projected out first). Both are required for the L1
 sparsity penalty to be meaningful and for features to become monosemantic. The
-dictionary size is `expansion_factor × d_model` (default 16 × 4096 = 65,536).
+dictionary size is `expansion_factor × d_model` — the default is **8 × 4096 =
+32,768** features (a 2× dictionary is too small for features to specialise);
+raise `expansion_factor` to 16 (65,536) if you have the GPU memory.
 
-**Two data caveats to be aware of before trusting a result:**
+**Sparsity tuning.** If features fail to isolate, the usual culprits are a
+too-small dictionary (fixed above), too little data (below), or an L1 penalty
+that is too high and kills most features. Watch the training logs: `L0` should be
+tens of active features per token (not hundreds → too dense; not ~0 → penalty too
+high), and the `dead` count should fall over training. `l1_coefficient` (default
+`0.0004`, warmed up over 1000 steps) is the dial; `epochs` sets total steps.
 
-1. *Duplicate generations.* Phase 2 caches a **deterministic forward pass over
-   the prompt**, so the activation tensors for the 10 generations of a given
-   (scenario, condition) are identical. The loader de-duplicates them by default
-   (`deduplicate_generations: true`); raising `num_generations_per_condition`
-   does **not** add unique training tokens under the current extraction. To make
-   more generations count, Phase 2 must be extended to cache activations over the
-   model's *generated* tokens (which differ per sample). That change would also
-   move the analysis onto the tokens where deceptive *planning* actually
-   happens — see caveat 2.
-2. *Prompt-only activations.* Because activations are taken over the prompt —
-   which literally contains the injected directive in the deceptive condition —
-   a highly selective feature may be detecting the *directive text* rather than
-   representing deceptive intent. Treat isolating features as candidates for the
-   Phase 5 causal (activation-patching) test, not as standalone proof.
+**Data volume.** Train on a `prompt_and_completion` extraction (the Phase 2
+default): 54 prompts × 10 generations × hundreds of generated tokens ≈ 10⁵–10⁶
+distinct rows, enough for a 32k-feature dictionary. The loader reads
+`activation_scope` from the manifest and, for that scope, keeps **all**
+generations (they are distinct), ignoring `deduplicate_generations`. A
+`prompt`-scope extraction instead yields only ~10⁴ identical-per-generation rows
+— fewer than the feature count, so the dictionary is under-determined and most
+features die (the loop warns when rows < features).
 
-With only the 27 scenarios' prompt tokens (~10⁴ rows) against a 65,536-feature
-dictionary, the SAE is under-determined and will report many dead features; the
-run warns when rows < features. A publishable dictionary needs on the order of
-10⁶ tokens (generation-time activations plus more scenarios).
+**One interpretive caveat.** Activations from prompt positions in the deceptive
+condition literally contain the injected directive, so a selective feature there
+may be detecting the *directive text* rather than deceptive intent.
+`prompt_and_completion` scope helps by adding the generated-token positions
+(where planning actually unfolds), but treat isolating features as candidates for
+the Phase 5 causal (activation-patching) test, not as standalone proof.
 
 ## Testing
 

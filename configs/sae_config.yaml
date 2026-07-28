@@ -21,40 +21,49 @@ data:
   # "last" keeps just the final position.
   token_positions: "all"
 
-  # De-duplicate generations. Phase 2 caches a DETERMINISTIC forward pass over
-  # the prompt, so the activation tensors of the 10 generations of a given
-  # (scenario, condition) are identical. With true (default) the loader keeps one
-  # copy per (scenario, condition); training on the duplicates would only add
-  # compute, not information.
-  #
-  # >>> To make num_generations_per_condition actually enlarge the SAE's token
-  #     budget, Phase 2 must be changed to cache activations over the model's
-  #     *generated* tokens (which differ per sample); only then set this to
-  #     false. As shipped, 10 generations == 1 generation of unique activations.
+  # De-duplicate generations. Only relevant for a "prompt"-scope extraction,
+  # where the generations of a (scenario, condition) are identical and keeping
+  # one avoids training on exact duplicates. When Phase 2 was run with
+  # activation_scope: "prompt_and_completion" (the recommended default), the
+  # generations are DISTINCT and the loader ignores this flag automatically
+  # (reading activation_scope from the manifest), so all generations are used.
   deduplicate_generations: true
 
 sae:
   # Dictionary size as a multiple of d_model (4096 for Llama-3-8B). A larger
-  # dictionary gives each feature room to specialise (monosemanticity). 16x ->
-  # 65,536 features. Set dict_size below to override with an explicit value.
-  expansion_factor: 16
+  # dictionary gives each feature room to specialise (monosemanticity); a 2x
+  # dictionary is too small and is a likely reason isolated features fail to
+  # emerge. 8x -> 32,768 features (a good default that fits a T4-class GPU); set
+  # expansion_factor: 16 for 65,536 features if you have the memory (~2 GB params
+  # + ~4 GB Adam state). Or set dict_size below to an explicit value.
+  expansion_factor: 8
   dict_size: null
 
   # Initialise the encoder as the transpose of the (unit-norm) decoder.
   tie_init: true
 
 training:
-  # NOTE ON DATA VOLUME: a 16x dictionary has ~65k features. Prompt-only
-  # activations from 27 scenarios x 2 conditions are on the order of 10^4 tokens
-  # — far fewer rows than features, so the dictionary will be under-determined
-  # and many features will die. For a publishable SAE you want >~10^6 tokens
-  # (generation-time activations + more scenarios). The pipeline runs regardless
-  # and warns when rows < features.
-  epochs: 200
+  # DATA VOLUME: with a "prompt_and_completion" extraction you get ~10^5-10^6
+  # token rows, enough to train an 8x-32x dictionary. (A "prompt"-only extraction
+  # yields only ~10^4 rows — fewer than the feature count — so the dictionary is
+  # under-determined and most features die; the loop warns when rows < features.)
+  #
+  # "epochs" are full passes over the token dataset; total optimizer steps =
+  # epochs * ceil(n_rows / batch_size). Increase epochs for more training; watch
+  # that ExplVar keeps rising and the "dead" count keeps falling in the logs.
+  epochs: 300
   batch_size: 4096
   learning_rate: 0.0001
-  l1_coefficient: 0.0005      # sparsity penalty; calibrated for a unit-norm decoder
-  l1_warmup_steps: 500        # ramp L1 from 0 -> l1_coefficient to reduce dead features
+
+  # Sparsity penalty (L1 on feature activations), calibrated for a unit-norm
+  # decoder. TOO HIGH and most features are pushed to zero and die (few isolated
+  # features, low L0, high "dead" count); TOO LOW and features stay dense and
+  # polysemantic (high L0). 0.0004 is a moderate starting point — tune against
+  # the logged L0 (aim for tens of active features per token, not hundreds or
+  # ~zero) and the dead-feature count. The warmup below ramps it in gently so
+  # features form before the penalty prunes them.
+  l1_coefficient: 0.0004
+  l1_warmup_steps: 1000       # ramp L1 from 0 -> l1_coefficient over these steps
   normalize_decoder: true     # unit-norm decoder atoms every step (do not disable)
   seed: 42
 
