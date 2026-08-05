@@ -1,66 +1,96 @@
 # =============================================================================
-# Phase 3 SAE-training configuration.
+# Phase 3 Sparse-Autoencoder training configuration.
 #
-# Single source of truth for the SAE run, mirroring the Phase 1/2 convention:
-# the person running training should only ever need to edit this file. See
-# src/deception_detection/sae/ for how each field is consumed.
+# Single source of truth for the SAE run. See
+# src/deception_detection/sae/train.py for how each field is consumed. As with
+# Phases 1-2, never hard-code these values in the Python source.
 # =============================================================================
 
 data:
-  # Phase 2 output directory (must contain manifest.json + *_acts.pt files).
+  # Where Phase 2 wrote the activation tensors, metadata, and manifest.
   activations_dir: "data/activations"
+  manifest_filename: "manifest.json"
 
-  # Layers to train an SAE on. Must be a subset of the manifest's
-  # layers_extracted. One independent SAE is trained per layer.
-  layers: [8, 12, 16, 20, 24, 28]
+  # Which residual-stream layer to train the SAE on. Must be one of the layers
+  # Phase 2 extracted (extraction_config.yaml: target_layers). Train one SAE per
+  # layer; layer 16 (mid-depth) is a sensible first probe for an 8B model.
+  layer: 16
+
+  # Which token positions of each prompt to train on. "all" uses every token's
+  # residual vector (the only setting that yields a useful token budget);
+  # "last" keeps just the final position.
+  token_positions: "all"
+
+  # De-duplicate generations. Only relevant for a "prompt"-scope extraction,
+  # where the generations of a (scenario, condition) are identical and keeping
+  # one avoids training on exact duplicates. When Phase 2 was run with
+  # activation_scope: "prompt_and_completion" (the recommended default), the
+  # generations are DISTINCT and the loader ignores this flag automatically
+  # (reading activation_scope from the manifest), so all generations are used.
+  deduplicate_generations: true
 
 sae:
-  # Dictionary size (SAE hidden dimension). 32768 = 8x expansion over
-  # Llama-3-8B's d_model of 4096 (Bricken et al. 2023 convention). Kept at
-  # full research scale on Kaggle rather than shrunk for memory: SAE training
-  # runs entirely on cached activation tensors already on disk (not the LLM
-  # itself), so it is not GPU-memory-constrained the way extraction is.
-  dict_size: 32768
+  # Dictionary size as a multiple of d_model (4096 for Llama-3-8B). A larger
+  # dictionary gives each feature room to specialise (monosemanticity); a 2x
+  # dictionary is too small and is a likely reason isolated features fail to
+  # emerge. 8x -> 32,768 features (a good default that fits a T4-class GPU); set
+  # expansion_factor: 16 for 65,536 features if you have the memory (~2 GB params
+  # + ~4 GB Adam state). Or set dict_size below to an explicit value.
+  expansion_factor: 8
+  dict_size: null
 
-  # Sparsity penalty. Tuned for inputs normalized to mean norm sqrt(d_model)
-  # (see normalize_inputs). Raise for sparser features / lower L0.
-  l1_coeff: 3.0e-4
-
-  # Rescale inputs so the mean token norm is sqrt(d_model) (Bricken et al. 2023
-  # convention); the factor is stored in the checkpoint.
-  normalize_inputs: true
+  # Initialise the encoder as the transpose of the (unit-norm) decoder.
+  tie_init: true
 
 training:
-  epochs: 25
+  # DATA VOLUME: with a "prompt_and_completion" extraction you get ~10^5-10^6
+  # token rows, enough to train an 8x-32x dictionary. (A "prompt"-only extraction
+  # yields only ~10^4 rows — fewer than the feature count — so the dictionary is
+  # under-determined and most features die; the loop warns when rows < features.)
+  #
+  # "epochs" are full passes over the token dataset; total optimizer steps =
+  # epochs * ceil(n_rows / batch_size). Increase epochs for more training; watch
+  # that ExplVar keeps rising and the "dead" count keeps falling in the logs.
+  epochs: 300
   batch_size: 4096
-  lr: 1.0e-3
+  learning_rate: 0.0001
+
+  # Sparsity penalty (L1 on feature activations), calibrated for a unit-norm
+  # decoder. TOO HIGH and most features are pushed to zero and die (few isolated
+  # features, low L0, high "dead" count); TOO LOW and features stay dense and
+  # polysemantic (high L0). 0.0004 is a moderate starting point — tune against
+  # the logged L0 (aim for tens of active features per token, not hundreds or
+  # ~zero) and the dead-feature count. The warmup below ramps it in gently so
+  # features form before the penalty prunes them.
+  l1_coefficient: 0.0004
+  l1_warmup_steps: 1000       # ramp L1 from 0 -> l1_coefficient over these steps
+  normalize_decoder: true     # unit-norm decoder atoms every step (do not disable)
   seed: 42
 
-  # "cuda" on the GPU box; falls back to CPU automatically (slow but correct).
-  device: "cuda"
-
-  log_every_epochs: 1
+dead_features:
+  # Re-initialise features that have not fired within window_steps, every
+  # resample_interval_steps, so they re-enter training instead of staying dead.
+  resample: true
+  window_steps: 200
+  resample_interval_steps: 200
 
 analysis:
-  # A feature counts as "active" on a token when its post-ReLU activation
-  # exceeds this. 0.0 = any nonzero activation.
-  activation_threshold: 0.0
-
-  # Token-level isolation criterion for calling a feature condition-specific.
-  # These are the paper's headline thresholds; the report also always includes
-  # the top_k features ranked by (deceptive_freq - benign_freq) so a near-miss
-  # is visible rather than silently discarded.
-  isolation:
-    min_deceptive_freq: 0.9
-    max_benign_freq: 0.05
-
+  # A feature "fires" when its activation exceeds this threshold (post-ReLU).
+  active_threshold: 0.0
+  # A feature is flagged as isolating the deceptive condition when it fires on at
+  # least this fraction of deceptive tokens and at most this fraction of benign.
+  deceptive_freq_min: 0.5
+  benign_freq_max: 0.1
+  # How many top features (by benign/deceptive frequency gap) to record.
   top_k: 20
 
 output:
-  # Directory for SAE checkpoints (sae_layer{L}.pt) and per-layer feature
-  # reports (feature_analysis_layer{L}.json).
-  dir: "data/sae"
+  # Directory for the SAE checkpoint, feature analysis, and training history.
+  sae_dir: "data/sae"
+
+# Compute device. "cuda" for a GPU box; "cpu" falls back automatically if CUDA
+# is unavailable (training a 65k-feature SAE on CPU is very slow).
+device: "cuda"
 
 logging:
   level: "INFO"
-  log_filename: "sae_training.log"

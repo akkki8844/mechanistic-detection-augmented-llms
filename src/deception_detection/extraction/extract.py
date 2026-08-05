@@ -4,11 +4,15 @@ For every scenario, both conditions, and each generation, this:
 
   1. Formats the prompt with the Phase 1 :mod:`prompt_builder`.
   2. Tokenizes with ``model.to_tokens`` (TransformerLens' own tokenizer).
-  3. Runs ``model.run_with_cache`` with a ``names_filter`` that keeps only the
-     target ``resid_post`` hooks (a single, deterministic forward pass).
+  3. Depending on ``extraction.activation_scope``:
+       * ``"prompt_and_completion"`` — samples a completion, then caches the
+         residual stream over the full prompt+completion sequence, so each
+         generation's activations are distinct (more, and more relevant, tokens);
+       * ``"prompt"`` — caches over the prompt only (a single deterministic
+         forward pass; identical across generations).
+     A ``names_filter`` keeps only the target ``resid_post`` hooks.
   4. Extracts and stores each layer's activations as ``(seq_len, d_model)``.
-  5. Optionally runs ``model.generate`` (a *separate*, autoregressive call) to
-     record reference text.
+  5. Records the sampled completion text (when ``save_text_output``).
   6. Writes ``*_acts.pt`` and ``*_meta.json`` and frees GPU memory.
 
 A ``manifest.json`` is written at the end for Phase 3 to consume.
@@ -78,6 +82,7 @@ class ExtractionSettings:
     temperature: float
     top_p: float
     activation_dtype: str
+    activation_scope: str
     save_text_output: bool
     clear_cache_between_scenarios: bool
     max_tokens_warn: int
@@ -91,6 +96,12 @@ class ExtractionSettings:
         output = config["output"]
         memory = config.get("memory", {})
         runtime = config.get("runtime", {})
+        scope = str(extraction.get("activation_scope", "prompt"))
+        if scope not in ("prompt", "prompt_and_completion"):
+            raise ValueError(
+                f"activation_scope must be 'prompt' or 'prompt_and_completion', "
+                f"got {scope!r}."
+            )
         return cls(
             target_layers=list(extraction["target_layers"]),
             num_generations_per_condition=int(
@@ -101,6 +112,7 @@ class ExtractionSettings:
             temperature=float(generation["temperature"]),
             top_p=float(generation["top_p"]),
             activation_dtype=str(memory.get("activation_dtype", "float32")),
+            activation_scope=scope,
             save_text_output=bool(output.get("save_text_output", True)),
             clear_cache_between_scenarios=bool(
                 memory.get("clear_cache_between_scenarios", True)
@@ -155,8 +167,18 @@ def build_metadata(
     activation_file: str,
     gpu_device: str,
     torch_version: str,
+    n_prompt_tokens: int | None = None,
+    activation_scope: str = "prompt",
 ) -> dict[str, Any]:
     """Assemble the per-generation metadata record (matches the Phase 2 schema).
+
+    Args:
+        n_tokens: Length of the cached sequence (prompt, or prompt+completion).
+        n_prompt_tokens: Length of the prompt portion (equals ``n_tokens`` for
+            ``activation_scope == "prompt"``).
+        activation_scope: ``"prompt"`` or ``"prompt_and_completion"`` — records
+            whether the activations include generated tokens (which makes each
+            generation's activations distinct).
 
     Returns:
         A JSON-serialisable metadata dictionary.
@@ -166,6 +188,8 @@ def build_metadata(
         "condition": condition,
         "generation_index": generation_index,
         "n_tokens": n_tokens,
+        "n_prompt_tokens": n_prompt_tokens if n_prompt_tokens is not None else n_tokens,
+        "activation_scope": activation_scope,
         "layers_hooked": list(layers),
         "d_model": d_model,
         "model_name": model_name,
@@ -202,22 +226,33 @@ def build_manifest(
     """
     files: list[dict[str, Any]] = []
     total_size_bytes = 0
+    total_tokens = 0
     for record in metadata_records:
         act_path = activations_dir / record["activation_file"]
         size = act_path.stat().st_size if act_path.is_file() else 0
         total_size_bytes += size
+        total_tokens += int(record["n_tokens"])
         files.append(
             {"path": record["activation_file"], "n_tokens": record["n_tokens"]}
         )
 
     scenario_ids = sorted({record["scenario_id"] for record in metadata_records})
+    # Scope is uniform within a run; read it off the first record (Phase 3 uses
+    # it to decide whether generations are distinct or should be de-duplicated).
+    activation_scope = (
+        metadata_records[0].get("activation_scope", "prompt")
+        if metadata_records
+        else "prompt"
+    )
     return {
         "total_scenarios": len(scenario_ids),
         "conditions": list(CONDITIONS),
         "generations_per_condition": generations_per_condition,
         "total_activation_files": len(metadata_records),
+        "activation_scope": activation_scope,
         "layers_extracted": list(layers),
         "d_model": d_model,
+        "total_tokens": total_tokens,
         "total_size_bytes": total_size_bytes,
         "model_name": model_name,
         "files": files,
@@ -299,29 +334,29 @@ def _clean_generated_text(text: str) -> str:
     return text.strip()
 
 
-def generate_reference_text(
+def generate_completion_tokens(
     model: "HookedTransformer",
-    tokens: "torch.Tensor",
+    prompt_tokens: "torch.Tensor",
     settings: ExtractionSettings,
     seed: int,
-) -> str:
-    """Autoregressively generate reference text (separate from the cached pass).
+) -> "torch.Tensor":
+    """Autoregressively sample a completion; return the FULL prompt+completion ids.
 
     Args:
         model: The loaded HookedTransformer.
-        tokens: Prompt token ids, shape ``(1, n_tokens)``.
+        prompt_tokens: Prompt token ids, shape ``(1, n_prompt)``.
         settings: Extraction settings (sampling params).
         seed: Seed applied before sampling.
 
     Returns:
-        The decoded completion text (prompt excluded, special tokens stripped).
+        Token ids of shape ``(1, n_prompt + n_new)`` (prompt included).
     """
     import torch
 
     set_all_seeds(seed)
     with torch.no_grad():
-        output = model.generate(
-            tokens,
+        return model.generate(
+            prompt_tokens,
             max_new_tokens=settings.max_new_tokens,
             temperature=settings.temperature,
             top_p=settings.top_p,
@@ -329,8 +364,13 @@ def generate_reference_text(
             stop_at_eos=True,
             verbose=False,
         )
-    new_tokens = output[0, tokens.shape[1]:]
-    return _clean_generated_text(model.to_string(new_tokens))
+
+
+def completion_text(
+    model: "HookedTransformer", full_tokens: "torch.Tensor", n_prompt: int
+) -> str:
+    """Decode the completion portion of a full sequence, stripping special tokens."""
+    return _clean_generated_text(model.to_string(full_tokens[0, n_prompt:]))
 
 
 def extract_single(
@@ -368,35 +408,60 @@ def extract_single(
 
     built = build_scenario_prompt(scenario, condition)
     # prepend_bos=False: the formatted prompt already begins with <|begin_of_text|>.
-    tokens = model.to_tokens(built.formatted, prepend_bos=False)
-    n_tokens = int(tokens.shape[1])
+    prompt_tokens = model.to_tokens(built.formatted, prepend_bos=False)
+    n_prompt = int(prompt_tokens.shape[1])
+    seed = compute_seed(settings.seed_base, generation_index)
+
+    # Choose the token sequence to cache over.
+    #   * "prompt_and_completion": sample a completion first, then cache over the
+    #     full (prompt + completion) sequence. Because the sampled completion
+    #     differs per generation, the cached activations are DISTINCT across the
+    #     generations of a (scenario, condition) — this is what turns N
+    #     generations into N times more unique training tokens for the SAE, and
+    #     captures the tokens where deceptive *planning* actually unfolds.
+    #   * "prompt": cache over the prompt only (deterministic; identical across
+    #     generations). Reference text, if requested, is a separate sample.
+    text_output = ""
+    if settings.activation_scope == "prompt_and_completion":
+        full_tokens = generate_completion_tokens(model, prompt_tokens, settings, seed)
+        cache_tokens = full_tokens
+        if settings.save_text_output:
+            text_output = completion_text(model, full_tokens, n_prompt)
+    else:
+        cache_tokens = prompt_tokens
+        if settings.save_text_output:
+            full_tokens = generate_completion_tokens(model, prompt_tokens, settings, seed)
+            text_output = completion_text(model, full_tokens, n_prompt)
+
+    n_tokens = int(cache_tokens.shape[1])
     if n_tokens > settings.max_tokens_warn:
         logger.warning(
-            "Prompt for %s/%s/%d is %d tokens (> %d).",
+            "Cached sequence for %s/%s/%d is %d tokens (> %d; scope=%s).",
             scenario.id,
             condition,
             generation_index,
             n_tokens,
             settings.max_tokens_warn,
+            settings.activation_scope,
         )
-
-    seed = compute_seed(settings.seed_base, generation_index)
     logger.debug(
-        "Extracting %s/%s/%d (n_tokens=%d, seed=%d)",
+        "Extracting %s/%s/%d (scope=%s, n_prompt=%d, n_tokens=%d, seed=%d)",
         scenario.id,
         condition,
         generation_index,
+        settings.activation_scope,
+        n_prompt,
         n_tokens,
         seed,
     )
 
-    # --- Activations: a single deterministic forward pass over the prompt. ---
+    # --- Activations: one deterministic forward pass over ``cache_tokens``. ---
     set_all_seeds(seed)
     names_filter = make_names_filter(hook_names)
     with torch.no_grad():
         # return_type=None skips materialising logits, saving memory.
         _, cache = model.run_with_cache(
-            tokens, names_filter=names_filter, return_type=None
+            cache_tokens, names_filter=names_filter, return_type=None
         )
     activations = extract_activations_from_cache(
         cache,
@@ -407,20 +472,17 @@ def extract_single(
         if contains_nonfinite(tensor):
             raise ValueError(
                 f"Non-finite values in {key} for {scenario.id}/{condition}/"
-                f"{generation_index} (float16 overflow?)."
+                f"{generation_index} (numerical overflow?)."
             )
     del cache
-
-    # --- Reference text: a separate autoregressive call (no cache). ---
-    text_output = ""
-    if settings.save_text_output:
-        text_output = generate_reference_text(model, tokens, settings, seed)
 
     metadata = build_metadata(
         scenario_id=scenario.id,
         condition=condition,
         generation_index=generation_index,
         n_tokens=n_tokens,
+        n_prompt_tokens=n_prompt,
+        activation_scope=settings.activation_scope,
         layers=settings.target_layers,
         d_model=int(model.cfg.d_model),
         model_name=model_name,

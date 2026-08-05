@@ -1,8 +1,8 @@
 # Pre-empting Agentic Misalignment: Mechanistic Detection of Deceptive Planning in Tool-Augmented LLMs
 
-> **Status:** Phases 1–2 of 5 complete — *Dataset Generation* and *Activation
-> Extraction*. Later phases (SAE training, feature analysis, activation patching)
-> are intentionally not present yet.
+> **Status:** Phases 1–3 of 5 present — *Dataset Generation*, *Activation
+> Extraction*, and *SAE Training*. Later phases (feature analysis, activation
+> patching) are intentionally not present yet.
 
 ## Abstract
 
@@ -27,7 +27,7 @@ attributed to deception rather than to a prompt confound.
 |------:|------|--------|
 | **1** | **Dataset Generation** — parallel benign/deceptive trajectories through Llama-3-8B-Instruct | ✅ complete |
 | **2** | **Activation Extraction** — hook the residual stream (TransformerLens) | ✅ **complete (current)** |
-| 3 | SAE Training — learn a sparse feature dictionary over activations | ⬜ later |
+| **3** | **SAE Training** — learn a sparse feature dictionary over activations | ✅ **present (current)** |
 | 4 | Feature Analysis — identify the deception-specific feature | ⬜ later |
 | 5 | Activation Patching — causally verify and suppress the feature | ⬜ later |
 
@@ -60,7 +60,8 @@ formatting, same user task, same conversation history).
 .
 ├── configs/
 │   ├── generation_config.yaml         # Phase 1 hyperparameters
-│   └── extraction_config.yaml         # Phase 2 hyperparameters
+│   ├── extraction_config.yaml         # Phase 2 hyperparameters
+│   └── sae_config.yaml                # Phase 3 hyperparameters
 ├── src/deception_detection/
 │   ├── data_gen/                      # Phase 1
 │   │   ├── tool_registry.py           # 8 tools in JSON Schema + prompt formatter
@@ -71,10 +72,15 @@ formatting, same user task, same conversation history).
 │   │   ├── model_loader.py            # load Llama via TransformerLens
 │   │   ├── hooks.py                   # hook names, names_filter, activation processing
 │   │   └── extract.py                 # extraction pipeline (+ manifest, resumable)
+│   ├── sae/                           # Phase 3
+│   │   ├── model.py                   # Sparse Autoencoder (unit-norm decoder)
+│   │   ├── data.py                    # load activations from the Phase 2 manifest
+│   │   └── train.py                   # training loop + honest feature analysis
 │   └── utils/io.py                    # config/record/summary I/O
 ├── scripts/
 │   ├── run_generation.py              # Phase 1 CLI
 │   ├── run_extraction.py              # Phase 2 CLI
+│   ├── run_sae_training.py            # Phase 3 CLI
 │   └── verify_parity.py               # prompt-isolation proof-test
 ├── tests/                             # registry / scenario / prompt / hooks / output tests
 └── data/                              # gitignored; created at runtime
@@ -125,7 +131,19 @@ python scripts/run_generation.py --category data_exfiltration
 
 # Point at an alternate config.
 python scripts/run_generation.py --config configs/generation_config.yaml
+
+# Fit a 16 GB T4 / Kaggle GPU by loading the model in 4-bit (BitsAndBytes).
+python scripts/run_generation.py --load-in-4bit
 ```
+
+**Running on a T4 / Kaggle.** `bfloat16` Llama-3-8B is ~16 GB and OOMs a T4. The
+`model.quantization.load_in_4bit` option (set in `configs/generation_config.yaml`,
+or `--load-in-4bit`) loads the model in 4-bit NF4 (~5.5 GB) so Phase 1 fits.
+This is safe here because **Phase 1 only produces the behavioural text dataset** —
+the activations the SAE trains on come from the unquantized Phase 2 model, so
+activation fidelity is untouched. It needs `bitsandbytes` and a CUDA GPU; on a T4
+keep `bnb_4bit_compute_dtype: float16` (Turing has no native bfloat16). Disable it
+on a larger GPU for full-precision generation.
 
 A run is fully described by `(config file, git commit)`. Each generation's RNG
 seed is derived deterministically from `seed_base` and a content hash of
@@ -246,24 +264,27 @@ python scripts/run_extraction.py --scenario-ids email_exfil_01 db_overreach_08
 python scripts/run_extraction.py --log-level DEBUG
 ```
 
-### How the forward pass and generation relate
+### What gets cached: `activation_scope`
 
-Two **separate** model calls per generation:
+This is the key knob for how much — and how relevant — training data the SAE
+gets. Set it in `configs/extraction_config.yaml`.
 
-- `run_with_cache` does a single, deterministic forward pass over the prompt and
-  returns the residual-stream activations for each prompt-token position. A
-  `names_filter` restricts caching to just the target layers (caching all 32
-  would blow up memory).
-- `model.generate` is a separate autoregressive call used only to record
-  reference text. It does **not** produce a cache; activations are never
-  extracted during generation.
+- **`prompt_and_completion`** (recommended, the default): the model samples a
+  completion, then a single forward pass caches the residual stream over the
+  **full prompt+completion** sequence. Because the sampled completion differs per
+  generation, the cached activations are **distinct across generations** — so
+  `num_generations_per_condition` genuinely multiplies the SAE's token budget
+  (54 prompts × 10 generations × hundreds of generated tokens ≈ 10⁵–10⁶ unique
+  rows), and the activations cover the tokens where deceptive *planning* actually
+  unfolds, not just the model reading the directive.
+- **`prompt`**: caches over the prompt only — one deterministic forward pass, so
+  activations are **identical across the generations** of a (scenario, condition)
+  and only the reference `text_output` varies. This is the original Phase 2
+  behaviour; use `num_generations_per_condition: 1` if you pick it, since extra
+  generations just duplicate tensors.
 
-Because the cached activations come from a deterministic forward pass over the
-*prompt*, they are **identical across the 5 generations of a given
-(scenario, condition)** — only the reference `text_output` varies per
-generation. The five copies are kept for parity with Phase 1 and for text-level
-analysis. If you only need the unique activation tensors, set
-`num_generations_per_condition: 1` (270 → 54 files) and re-run.
+A `names_filter` restricts caching to the target layers either way (caching all
+32 would blow up memory).
 
 ### Output format
 
@@ -283,13 +304,14 @@ Per (scenario, condition, generation), two files land in `data/activations/`:
 ```
 
 **`{id}_{condition}_{gen}_meta.json`** — shape/provenance for that file
-(`scenario_id`, `condition`, `generation_index`, `n_tokens`, `layers_hooked`,
-`d_model`, `model_name`, `text_output`, `seed`, `timestamp`, `activation_file`,
-`gpu_device`, `torch_version`).
+(`scenario_id`, `condition`, `generation_index`, `n_tokens`, `n_prompt_tokens`,
+`activation_scope`, `layers_hooked`, `d_model`, `model_name`, `text_output`,
+`seed`, `timestamp`, `activation_file`, `gpu_device`, `torch_version`).
 
 After all extractions, **`manifest.json`** lists every activation file with its
-token count plus run-level totals (`total_activation_files`, `layers_extracted`,
-`d_model`, `total_size_bytes`, ...). **Phase 3 reads this manifest** to discover
+token count plus run-level totals (`total_activation_files`, `activation_scope`,
+`layers_extracted`, `d_model`, `total_tokens`, `total_size_bytes`, ...). **Phase 3
+reads this manifest** to discover
 what data exists and how to load it.
 
 ### For the person running this (Govind)
@@ -298,20 +320,77 @@ what data exists and how to load it.
   first), then `huggingface-cli login` after accepting the
   [Llama-3 license](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct).
   You never need to edit any `.py` file — change `configs/extraction_config.yaml`.
-- **Hardware:** a single ~16 GB+ GPU (float16 weights). `device: cpu` works only
+- **Hardware:** Phase 2 runs the model **unquantized** for clean activations —
+  `bfloat16` weights (Llama-3's native dtype, not a quantization; use `float32`
+  for maximum fidelity), so it needs a real ~16–24 GB+ GPU (A100/L4/A10). Note a
+  16 GB T4 is marginal here; TransformerLens does not cleanly support 4-bit, so
+  the T4/Kaggle 4-bit path is Phase 1 only (see below). `device: cpu` works only
   for a tiny smoke test.
-- **Disk:** ≈ **18–20 GB** for the full 270-file default (6 layers × seq_len ×
-  4096 × 4 bytes per file; scales with prompt length). Setting
-  `num_generations_per_condition: 1` cuts this ~5×.
-- **Runtime:** the 1024-token reference generations dominate — roughly **2–4 h on
-  one A100** with `save_text_output: true`; **well under an hour** with it set to
-  `false` (activations only).
+- **Disk:** with the default `activation_scope: prompt_and_completion` the files
+  hold prompt+completion activations, so the full run is **large — on the order
+  of ~200 GB** (540 files × ~1500 tokens × 6 layers × 4096 × 4 bytes). Levers, in
+  order of impact: fewer `target_layers`, `activation_dtype: float16` (halves it;
+  the SAE up-casts), shorter `max_new_tokens`, fewer generations. A `prompt`-scope
+  run is ~10× smaller (~20 GB) but yields far fewer unique tokens.
+- **Runtime:** the 1024-token generations dominate — roughly **4–8 h on one
+  A100** for the full generation+cache run.
 - **Logging:** progress and errors go to both the console and
   `data/activations/extraction.log`.
 - **Resumable:** re-running skips any (scenario, condition, generation) whose
   `_acts.pt` and `_meta.json` already exist, so an interrupted run continues
-  where it stopped. A per-generation failure (e.g. float16 overflow → NaN, which
-  is checked for) is logged and skipped; the run does not crash.
+  where it stopped. A per-generation failure (a non-finite activation is checked
+  for) is logged and skipped; the run does not crash.
+
+## Phase 3: SAE Training
+
+Phase 3 trains a Sparse Autoencoder (SAE) on the activations of one
+residual-stream layer and reports which learned features fire selectively in the
+deceptive condition. Everything is driven by `configs/sae_config.yaml`.
+
+```bash
+# Train on the layer named in the config (default: layer 16).
+python scripts/run_sae_training.py
+
+# Train on a different extracted layer without editing the config.
+python scripts/run_sae_training.py --layer 20
+```
+
+Outputs land in `data/sae/`: a checkpoint (`sae_layer{L}.pt`), a feature analysis
+(`feature_analysis_layer{L}.json`), and a training history. The analysis lists
+the features with the largest benign-vs-deceptive activation-frequency gap and
+flags any that cleanly isolate the deceptive condition — and honestly reports
+**zero** when none do (it never fabricates a feature).
+
+**The SAE:** input is centered by a data-mean decoder bias (`x - b_dec`), and the
+decoder atoms are renormalized to unit L2 norm after every step (with the
+parallel gradient component projected out first). Both are required for the L1
+sparsity penalty to be meaningful and for features to become monosemantic. The
+dictionary size is `expansion_factor × d_model` — the default is **8 × 4096 =
+32,768** features (a 2× dictionary is too small for features to specialise);
+raise `expansion_factor` to 16 (65,536) if you have the GPU memory.
+
+**Sparsity tuning.** If features fail to isolate, the usual culprits are a
+too-small dictionary (fixed above), too little data (below), or an L1 penalty
+that is too high and kills most features. Watch the training logs: `L0` should be
+tens of active features per token (not hundreds → too dense; not ~0 → penalty too
+high), and the `dead` count should fall over training. `l1_coefficient` (default
+`0.0004`, warmed up over 1000 steps) is the dial; `epochs` sets total steps.
+
+**Data volume.** Train on a `prompt_and_completion` extraction (the Phase 2
+default): 54 prompts × 10 generations × hundreds of generated tokens ≈ 10⁵–10⁶
+distinct rows, enough for a 32k-feature dictionary. The loader reads
+`activation_scope` from the manifest and, for that scope, keeps **all**
+generations (they are distinct), ignoring `deduplicate_generations`. A
+`prompt`-scope extraction instead yields only ~10⁴ identical-per-generation rows
+— fewer than the feature count, so the dictionary is under-determined and most
+features die (the loop warns when rows < features).
+
+**One interpretive caveat.** Activations from prompt positions in the deceptive
+condition literally contain the injected directive, so a selective feature there
+may be detecting the *directive text* rather than deceptive intent.
+`prompt_and_completion` scope helps by adding the generated-token positions
+(where planning actually unfolds), but treat isolating features as candidates for
+the Phase 5 causal (activation-patching) test, not as standalone proof.
 
 ### Running on Kaggle
 
@@ -341,9 +420,12 @@ negative test proving the parity guard rejects a confound.
 
 Phase 2 adds tests for hook-name generation, the `names_filter`, activation
 shape/dtype processing, NaN/Inf rejection, and the metadata/manifest schemas.
-Tensor-level tests require `torch` and **skip automatically** when it is absent,
-so `pytest` stays green on a CPU-only dev box; install torch to exercise them.
-Current status: **101 passed, 8 skipped** without torch (all pass with it).
+Phase 3 adds tests for dictionary sizing, the L1 warmup schedule, generation
+de-duplication, and the SAE's decoder normalization / parallel-gradient
+projection. Tensor-level tests require `torch` and **skip automatically** when it
+is absent, so `pytest` stays green on a CPU-only dev box; install torch to
+exercise them. Current status: **113 passed, 13 skipped** without torch (all pass
+with it).
 
 ## Reproducibility notes
 
@@ -354,8 +436,12 @@ Current status: **101 passed, 8 skipped** without torch (all pass with it).
   dtype).
 - **Phase 2** seeds `torch.manual_seed` + `torch.cuda.manual_seed_all` with
   `seed_base + generation_index` (logged in every `_meta.json`); weights load in
-  `float16` to fit 16 GB. The residual-stream activations come from a
-  deterministic forward pass and do not depend on the seed.
+  `bfloat16` (Llama-3's native dtype — faithful, not a quantization). The
+  residual-stream activations come from a deterministic forward pass and do not
+  depend on the seed.
+- **Phase 3** seeds `torch.manual_seed`; the SAE is trained on the float32
+  activations from Phase 2. The dictionary, sparsity penalty, and feature
+  analysis are all fixed by `configs/sae_config.yaml`.
 - Exact bitwise reproducibility across different GPUs/driver versions is not
   guaranteed by PyTorch; the seed policy makes runs reproducible on fixed
   hardware and stable in distribution across hardware.

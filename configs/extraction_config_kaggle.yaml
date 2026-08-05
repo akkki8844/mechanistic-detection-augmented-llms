@@ -11,9 +11,14 @@
 #     a clear error rather than an in-flight CUDA OOM if that's all that's visible.
 #   * dtype: "auto" — bfloat16 on Ampere+ (A100), float16 on Turing (T4, no
 #     native bf16 compute).
-#   * num_generations_per_condition: 1 — the cached activations come from a
-#     deterministic forward pass over the prompt and are identical across
-#     generations, so one file per (scenario, condition) is the full unique
+#   * activation_scope: "prompt" — the base config's "prompt_and_completion"
+#     mode (caching over sampled completions too) is deliberately NOT used here:
+#     at ~1500 tokens/file x 6 layers x 540 files it needs ~200 GB of disk,
+#     which does not fit Kaggle's working-directory quota. "prompt" caches a
+#     single deterministic forward pass per (scenario, condition) instead.
+#   * num_generations_per_condition: 1 — with activation_scope "prompt", the
+#     cached activations are identical across generations of a (scenario,
+#     condition), so one file per (scenario, condition) is the full unique
 #     dataset: 27 x 2 = 54 files.
 #   * save_text_output: false — Phase 3 (SAE) consumes activations only; the
 #     1024-token reference generations dominate runtime and were already
@@ -28,6 +33,7 @@ model:
 
 extraction:
   target_layers: [8, 12, 16, 20, 24, 28]
+  activation_scope: "prompt"
   num_generations_per_condition: 1
   seed_base: 42
 
