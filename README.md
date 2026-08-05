@@ -313,6 +313,19 @@ what data exists and how to load it.
   where it stopped. A per-generation failure (e.g. float16 overflow → NaN, which
   is checked for) is logged and skipped; the run does not crash.
 
+### Running on Kaggle
+
+A single Kaggle T4 (15 GB) cannot hold the unquantized float16 Llama-3-8B that
+Phase 2 needs for TransformerLens hooking. Use `configs/extraction_config_kaggle.yaml`
+instead of the default config: it resolves `n_devices`/`dtype` to `"auto"`, which
+shards the model across every visible GPU and picks bf16/fp16 by GPU capability —
+the same config works unmodified on Kaggle's "GPU T4 x2" accelerator, a single
+L4, or a single A100. If only a single T4 is visible, `load_hooked_model` raises
+a clear pre-flight error (not an in-flight `CUDA out of memory`) telling you to
+switch accelerators. Phase 1 generation supports 4-bit BitsAndBytes loading
+(`--load-in-4bit`) and fits any of these. See `kaggle_run.ipynb` for a runnable,
+cell-by-cell walkthrough of all three phases from `/kaggle/working/project`.
+
 ## Testing
 
 ```bash

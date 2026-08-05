@@ -186,24 +186,85 @@ def load_model_and_tokenizer(
         )
 
     name = model_cfg["name"]
+    trust_remote_code = bool(model_cfg.get("trust_remote_code", False))
+    device_map = model_cfg.get("device_map", "auto")
     logger.info("Loading tokenizer for %s", name)
-    tokenizer = AutoTokenizer.from_pretrained(
-        name, trust_remote_code=bool(model_cfg.get("trust_remote_code", False))
-    )
+    tokenizer = AutoTokenizer.from_pretrained(name, trust_remote_code=trust_remote_code)
     # Llama-3 ships without a pad token; alias EOS so batched/padded calls and
     # generation config do not warn or error.
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    logger.info("Loading model weights for %s (dtype=%s)", name, dtype_name)
-    model = AutoModelForCausalLM.from_pretrained(
-        name,
-        torch_dtype=dtype_map[dtype_name],
-        device_map=model_cfg.get("device_map", "auto"),
-        trust_remote_code=bool(model_cfg.get("trust_remote_code", False)),
-    )
+    load_kwargs: dict[str, Any] = {
+        "device_map": device_map,
+        "trust_remote_code": trust_remote_code,
+    }
+    quant_cfg = model_cfg.get("quantization") or {}
+    if bool(quant_cfg.get("load_in_4bit", False)):
+        # 4-bit (BitsAndBytes) so Phase 1 fits a 16 GB T4 / Kaggle GPU. This only
+        # affects the Phase 1 *behavioural* dataset (text trajectories); the SAE
+        # trains on Phase 2 activations from the unquantized TransformerLens
+        # model, so activation fidelity is unaffected. On Turing GPUs (T4) the
+        # 4-bit compute dtype must be float16, not bfloat16.
+        model = _load_4bit_model(model_cfg, load_kwargs)
+    else:
+        load_kwargs["torch_dtype"] = dtype_map[dtype_name]
+        logger.info("Loading model weights for %s (dtype=%s)", name, dtype_name)
+        model = AutoModelForCausalLM.from_pretrained(name, **load_kwargs)
     model.eval()
     return model, tokenizer
+
+
+def _load_4bit_model(
+    model_cfg: dict[str, Any], load_kwargs: dict[str, Any]
+) -> "PreTrainedModel":
+    """Load the model in 4-bit precision via BitsAndBytes.
+
+    Args:
+        model_cfg: The ``model`` config section (reads its ``quantization`` block).
+        load_kwargs: Base ``from_pretrained`` kwargs (device_map, trust_remote_code).
+
+    Returns:
+        The 4-bit quantized model.
+
+    Raises:
+        ImportError: If ``bitsandbytes`` is not installed.
+        RuntimeError: If the underlying ``from_pretrained`` call fails.
+    """
+    from importlib.util import find_spec
+
+    import torch
+    from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+
+    if find_spec("bitsandbytes") is None:
+        raise ImportError(
+            "bitsandbytes is required for 4-bit loading but is not installed."
+        )
+
+    quant_cfg = model_cfg["quantization"]
+    compute_dtype_name = str(quant_cfg.get("bnb_4bit_compute_dtype", "float16"))
+    compute_dtype = getattr(torch, compute_dtype_name, torch.float16)
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type=str(quant_cfg.get("bnb_4bit_quant_type", "nf4")),
+        bnb_4bit_use_double_quant=bool(quant_cfg.get("bnb_4bit_use_double_quant", True)),
+        bnb_4bit_compute_dtype=compute_dtype,
+    )
+    name = model_cfg["name"]
+    logger.info(
+        "Loading %s in 4-bit (nf4, compute_dtype=%s) via BitsAndBytes.",
+        name,
+        compute_dtype_name,
+    )
+    # torch_dtype must NOT be passed alongside a quantization_config.
+    try:
+        return AutoModelForCausalLM.from_pretrained(
+            name, quantization_config=bnb_config, **load_kwargs
+        )
+    except Exception as exc:  # noqa: BLE001 - surface the real HF loading error
+        raise RuntimeError(
+            f"4-bit model loading failed for {name!r}: {exc}"
+        ) from exc
 
 
 def _eot_terminators(tokenizer: "PreTrainedTokenizerBase") -> list[int]:
@@ -567,6 +628,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override num_generations_per_condition from the config.",
     )
     parser.add_argument(
+        "--load-in-4bit",
+        action="store_true",
+        help="Load the model in 4-bit (BitsAndBytes) to fit a 16 GB T4 / Kaggle GPU.",
+    )
+    parser.add_argument(
         "--log-level",
         default=None,
         help="Override the logging level from the config (e.g. DEBUG).",
@@ -587,6 +653,10 @@ def apply_cli_overrides(config: dict[str, Any], args: argparse.Namespace) -> Non
         config.setdefault("run", {})["categories"] = args.categories
     if args.num_generations is not None:
         config["generation"]["num_generations_per_condition"] = args.num_generations
+    if args.load_in_4bit:
+        config.setdefault("model", {}).setdefault("quantization", {})[
+            "load_in_4bit"
+        ] = True
     if args.log_level is not None:
         config.setdefault("logging", {})["level"] = args.log_level
 

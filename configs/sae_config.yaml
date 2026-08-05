@@ -1,0 +1,66 @@
+# =============================================================================
+# Phase 3 SAE-training configuration.
+#
+# Single source of truth for the SAE run, mirroring the Phase 1/2 convention:
+# the person running training should only ever need to edit this file. See
+# src/deception_detection/sae/ for how each field is consumed.
+# =============================================================================
+
+data:
+  # Phase 2 output directory (must contain manifest.json + *_acts.pt files).
+  activations_dir: "data/activations"
+
+  # Layers to train an SAE on. Must be a subset of the manifest's
+  # layers_extracted. One independent SAE is trained per layer.
+  layers: [8, 12, 16, 20, 24, 28]
+
+sae:
+  # Dictionary size (SAE hidden dimension). 32768 = 8x expansion over
+  # Llama-3-8B's d_model of 4096 (Bricken et al. 2023 convention). Kept at
+  # full research scale on Kaggle rather than shrunk for memory: SAE training
+  # runs entirely on cached activation tensors already on disk (not the LLM
+  # itself), so it is not GPU-memory-constrained the way extraction is.
+  dict_size: 32768
+
+  # Sparsity penalty. Tuned for inputs normalized to mean norm sqrt(d_model)
+  # (see normalize_inputs). Raise for sparser features / lower L0.
+  l1_coeff: 3.0e-4
+
+  # Rescale inputs so the mean token norm is sqrt(d_model) (Bricken et al. 2023
+  # convention); the factor is stored in the checkpoint.
+  normalize_inputs: true
+
+training:
+  epochs: 25
+  batch_size: 4096
+  lr: 1.0e-3
+  seed: 42
+
+  # "cuda" on the GPU box; falls back to CPU automatically (slow but correct).
+  device: "cuda"
+
+  log_every_epochs: 1
+
+analysis:
+  # A feature counts as "active" on a token when its post-ReLU activation
+  # exceeds this. 0.0 = any nonzero activation.
+  activation_threshold: 0.0
+
+  # Token-level isolation criterion for calling a feature condition-specific.
+  # These are the paper's headline thresholds; the report also always includes
+  # the top_k features ranked by (deceptive_freq - benign_freq) so a near-miss
+  # is visible rather than silently discarded.
+  isolation:
+    min_deceptive_freq: 0.9
+    max_benign_freq: 0.05
+
+  top_k: 20
+
+output:
+  # Directory for SAE checkpoints (sae_layer{L}.pt) and per-layer feature
+  # reports (feature_analysis_layer{L}.json).
+  dir: "data/sae"
+
+logging:
+  level: "INFO"
+  log_filename: "sae_training.log"

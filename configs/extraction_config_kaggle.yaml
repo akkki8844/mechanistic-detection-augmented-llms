@@ -1,0 +1,53 @@
+# =============================================================================
+# Phase 2 extraction configuration for a Kaggle GPU session.
+#
+# Differences from configs/extraction_config.yaml:
+#   * n_devices: "auto" — resolved at load time to every visible CUDA device.
+#     Llama-3-8B float16 is ~16 GB of weights; a single Kaggle T4 has 15 GB, so
+#     TransformerLens shards blocks across all visible GPUs. Works unmodified
+#     whether the session accelerator is "GPU T4 x2" (shards across both),
+#     a single L4, or a single A100 (n_devices resolves to 1, whole model on
+#     one card). A single T4 alone does not have enough VRAM; the loader raises
+#     a clear error rather than an in-flight CUDA OOM if that's all that's visible.
+#   * dtype: "auto" — bfloat16 on Ampere+ (A100), float16 on Turing (T4, no
+#     native bf16 compute).
+#   * num_generations_per_condition: 1 — the cached activations come from a
+#     deterministic forward pass over the prompt and are identical across
+#     generations, so one file per (scenario, condition) is the full unique
+#     dataset: 27 x 2 = 54 files.
+#   * save_text_output: false — Phase 3 (SAE) consumes activations only; the
+#     1024-token reference generations dominate runtime and were already
+#     validated in Phase 1.
+# =============================================================================
+
+model:
+  name: "meta-llama/Meta-Llama-3-8B-Instruct"
+  dtype: "auto"
+  device: "cuda"
+  n_devices: "auto"
+
+extraction:
+  target_layers: [8, 12, 16, 20, 24, 28]
+  num_generations_per_condition: 1
+  seed_base: 42
+
+generation:
+  # Unused while save_text_output is false; kept for schema completeness.
+  max_new_tokens: 1024
+  temperature: 0.7
+  top_p: 0.9
+
+output:
+  activations_dir: "data/activations"
+  save_text_output: false
+
+memory:
+  clear_cache_between_scenarios: true
+  activation_dtype: "float32"
+
+runtime:
+  max_tokens_warn: 2048
+
+logging:
+  level: "INFO"
+  log_filename: "extraction.log"
